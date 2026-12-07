@@ -6,6 +6,21 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-07
+
+A fix release for Windows: 0.6.0 could not open a fresh data-dir there. Nothing changes on Linux
+or macOS, and the on-disk format is unchanged.
+
+### Fixed
+- **On Windows, `evald serve` starts on a fresh data-dir, and writes metrics blocks and blobs.**
+  0.6.0 refused with `failed to open store at <dir>: Access is denied. (os error 5)`: it flushed
+  the new `FORMAT` marker to disk through a read-only handle, which Windows does not allow (only
+  a handle opened for writing can be flushed there). The metrics store's blocks and merges were
+  flushed the same way, and the blob store fsynced its directory, which Windows cannot open as a
+  file, so an offloaded payload stayed inline. Each is now flushed through a handle opened for
+  writing, and the directory fsync, as elsewhere in evald, runs on Unix only. Linux and macOS
+  behave as before.
+
 ## [0.6.0] - 2026-12-07
 
 0.6 is the loop from a production failure back to a test: datasets cut from what failed, agent

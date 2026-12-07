@@ -96,6 +96,12 @@ const NANOS_PER_MS = 1e6;
 export const fmtNum = (n: number | null | undefined): string =>
   n == null ? "—" : Number(n).toLocaleString("en-US");
 
+/** A summed spend: cents, and "<$0.01" for a cheap model rather than a misleading $0.00. */
+export function fmtUsd(v: number): string {
+  if (v > 0 && v < 0.005) return "<$0.01";
+  return "$" + v.toFixed(2);
+}
+
 export function fmtAgo(nanos: number | null | undefined): string {
   if (!nanos) return "—";
   const s = Math.max(0, Math.round((Date.now() - nanos / NANOS_PER_MS) / 1000));

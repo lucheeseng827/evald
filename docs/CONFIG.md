@@ -814,11 +814,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - id: gate
-        uses: lucheeseng827/evald@v0.6.0
+        uses: lucheeseng827/evald@v0.6.1
         with:
           config: evals/eval.yaml   # required
           # command: suite          # `eval` (default) or `suite`
-          # version: v0.6.0         # pin the evald release; `latest` follows the newest
+          # version: v0.6.1         # pin the evald release; `latest` follows the newest
       - if: always()
         uses: actions/upload-artifact@v4
         with: { name: evald-junit, path: "${{ steps.gate.outputs.junit }}" }
@@ -861,7 +861,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/cache/restore@v4            # every build reads main's baseline
         with: { path: .evald-data, key: evald-${{ github.run_id }}, restore-keys: evald- }
-      - uses: lucheeseng827/evald@v0.6.0
+      - uses: lucheeseng827/evald@v0.6.1
         with:
           config: evals/eval.yaml
           compare: previous
@@ -933,21 +933,21 @@ silently.
 
 ```yaml
 include:
-  - remote: https://raw.githubusercontent.com/lucheeseng827/evald/v0.6.0/ops/gitlab/evald.gitlab-ci.yml
+  - remote: https://raw.githubusercontent.com/lucheeseng827/evald/v0.6.1/ops/gitlab/evald.gitlab-ci.yml
 evals:
   extends: .evald
   rules: [{ if: $CI_PIPELINE_SOURCE == "merge_request_event" }]
   variables:
     EVALD_CONFIG: evals/eval.yaml
-    EVALD_VERSION: v0.6.0
-    EVALD_SCRIPTS: https://raw.githubusercontent.com/lucheeseng827/evald/v0.6.0
+    EVALD_VERSION: v0.6.1
+    EVALD_SCRIPTS: https://raw.githubusercontent.com/lucheeseng827/evald/v0.6.1
     EVALD_COMPARE: previous
     EVALD_COMPARE_ARGS: --fail-on-regression
     EVALD_COMMENT: "true"
 evals-baseline:
   extends: .evald-baseline
   rules: [{ if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH }]
-  variables: { EVALD_CONFIG: evals/eval.yaml, EVALD_VERSION: v0.6.0, EVALD_SCRIPTS: https://raw.githubusercontent.com/lucheeseng827/evald/v0.6.0 }
+  variables: { EVALD_CONFIG: evals/eval.yaml, EVALD_VERSION: v0.6.1, EVALD_SCRIPTS: https://raw.githubusercontent.com/lucheeseng827/evald/v0.6.1 }
 ```
 
 ### Any other CI

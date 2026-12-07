@@ -180,7 +180,9 @@ pub fn stamp_format(
     json.push('\n');
     let tmp = data_dir.join(format!("{FORMAT_FILE}.tmp"));
     fs::write(&tmp, json)?;
-    File::open(&tmp)?.sync_all()?;
+    // Through a handle opened for writing: Windows flushes a file (FlushFileBuffers) only
+    // through one, and refuses a read-only handle with "Access is denied".
+    fs::OpenOptions::new().write(true).open(&tmp)?.sync_all()?;
     fs::rename(&tmp, data_dir.join(FORMAT_FILE))?;
     fsync_dir(data_dir)?;
     Ok(marker)

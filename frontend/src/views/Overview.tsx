@@ -1,5 +1,5 @@
 import { useApi } from "../hooks";
-import { api, fmtNum, postSql, type IngestStats, type Score, type Span, type SqlResponse } from "../api";
+import { api, fmtNum, fmtUsd, postSql, type IngestStats, type Score, type Span, type SqlResponse } from "../api";
 import { Badge, Card, DataTable, Kpi, Loading, Meter, Mono, Faint, scoreTone, scoreValue } from "../components";
 import { useEffect, useState } from "react";
 import { EvalSummary } from "./Evals";
@@ -7,7 +7,7 @@ import { EvalSummary } from "./Evals";
 // The same grouping the Cost view offers, pinned to model and capped at the few rows
 // that fit here — this card used to hold nothing but a sentence pointing at that view.
 const COST_BY_MODEL =
-  "SELECT model, COUNT(*) spans, SUM(total_tokens) tokens, SUM(cost_usd) cost_usd FROM spans GROUP BY model ORDER BY tokens DESC";
+  "SELECT model, COUNT(*) spans, SUM(total_tokens) tokens, SUM(cost_usd) cost_usd FROM spans GROUP BY model ORDER BY tokens DESC NULLS LAST";
 
 export function Overview() {
   const stats = useApi<IngestStats>("/v1/stats");
@@ -66,7 +66,7 @@ export function Overview() {
                 columns={[
                   { header: "Model", cell: (r) => (r.model == null ? <Faint>(untagged)</Faint> : <Mono>{String(r.model)}</Mono>) },
                   { header: "Tokens", width: "0.7fr", align: "right", cell: (r) => <Mono>{fmtNum(r.tokens as number)}</Mono> },
-                  { header: "Cost", width: "0.6fr", align: "right", cell: (r) => (r.cost_usd == null ? <Faint>—</Faint> : <Mono>${Number(r.cost_usd).toFixed(2)}</Mono>) },
+                  { header: "Cost", width: "0.6fr", align: "right", cell: (r) => (r.cost_usd == null ? <Faint>—</Faint> : <Mono>{fmtUsd(Number(r.cost_usd))}</Mono>) },
                 ]} />
             ) : <Loading label="no spans yet" />}
         </Card>

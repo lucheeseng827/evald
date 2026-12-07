@@ -2,6 +2,9 @@ import { useEffect, useMemo, useState } from "react";
 import { api, fmtAgo, fmtDur, fmtNum, type Score, type Span } from "../api";
 import { Badge, Card, DataTable, Faint, Loading, Mono, Tag, scoreTone, scoreValue } from "../components";
 
+/** An attribute value longer than this is shown as a block under its key, not beside it. */
+const LONG_VALUE = 40;
+
 interface TraceRow { id: string; name: string; model: string; count: number; tokens: number; start: number; }
 
 function groupTraces(spans: Span[]): TraceRow[] {
@@ -216,7 +219,15 @@ function SpanDetail({ span, scores }: { span: Span; scores: Score[] }) {
       <div className="grid k2">
         <div>
           <div className="sub-label">Attributes</div>
-          {attrs.map(([k, v], i) => <div key={i} className="kv"><span className="k">{k}</span><span className="v">{v}</span></div>)}
+          {attrs.map(([k, v], i) =>
+            // A long value (a prompt, a reply, a JSON body) gets a block of its own under its
+            // key, read left to right; squeezed beside the key it broke every few characters.
+            v.length > LONG_VALUE || v.includes("\n") ? (
+              <div key={i} className="kv-long"><span className="k">{k}</span><div className="payload">{v}</div></div>
+            ) : (
+              <div key={i} className="kv"><span className="k">{k}</span><span className="v">{v}</span></div>
+            ),
+          )}
         </div>
         <div>
           <div className="sub-label">Scores on span</div>

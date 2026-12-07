@@ -213,8 +213,13 @@ button { font-family: inherit; }
 .banner { position: fixed; top: 14px; left: 50%; transform: translateX(-50%); z-index: 50; display: flex; align-items: center; gap: 12px; max-width: 640px; background: var(--eg-bg-elev); border: 1px solid var(--eg-danger); color: var(--eg-fg); border-radius: 10px; padding: 10px 14px; font-size: 13px; box-shadow: 0 12px 32px rgba(0,0,0,.4); }
 .banner .banner-close { background: none; border: none; color: var(--eg-faint); cursor: pointer; font-size: 16px; }
 .kv { display: flex; justify-content: space-between; gap: 12px; font-size: 12px; margin-bottom: 7px; }
-.kv .k { font-family: var(--font-mono); color: var(--eg-muted); }
-.kv .v { font-family: var(--font-mono); color: var(--eg-fg); text-align: right; word-break: break-all; }
+.kv .k { font-family: var(--font-mono); color: var(--eg-muted); flex-shrink: 0; }
+/* A short value beside its key: a break only where nothing else fits (an id with no spaces),
+   never mid-word for ordinary text. Long values get a .kv-long block instead. */
+.kv .v { font-family: var(--font-mono); color: var(--eg-fg); text-align: right; min-width: 0; overflow-wrap: anywhere; }
+.kv-long { font-size: 12px; margin-bottom: 9px; }
+.kv-long .k { display: block; font-family: var(--font-mono); color: var(--eg-muted); margin-bottom: 4px; }
+.kv-long .payload { max-height: 180px; }
 .payload { font-family: var(--font-mono); font-size: 12px; background: var(--eg-bg); border: 1px solid var(--eg-border-soft); border-radius: 8px; padding: 10px; white-space: pre-wrap; word-break: break-word; max-height: 260px; overflow: auto; }
 .payload-more, .badge-button { background: none; border: none; padding: 0; cursor: pointer; text-align: inherit; }
 .payload-more { color: var(--eg-brand); font-size: 12px; margin-top: 4px; }

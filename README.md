@@ -15,7 +15,7 @@ inside a locked-down CI runner.
 [![Image size](https://img.shields.io/docker/image-size/mancube/evald?sort=semver&label=image)](https://hub.docker.com/r/mancube/evald)
 [![Platforms](https://img.shields.io/badge/platform-linux%2Famd64%20%7C%20arm64-informational)](https://hub.docker.com/r/mancube/evald)
 
-**Status: released.** The current release is **0.6.0**. Each tagged release publishes:
+**Status: released.** The current release is **0.6.1**. Each tagged release publishes:
 - static binaries for Linux (musl, `x86_64` and `aarch64`), macOS (`x86_64` and `aarch64`) and
   Windows (`x86_64`), with a signed `SHA256SUMS`, an SPDX SBOM and an air-gap bundle, on the
   [GitHub release](https://github.com/lucheeseng827/evald/releases);
@@ -61,21 +61,27 @@ inside a locked-down CI runner.
 
 The embedded console (served at `/`, bundled into the binary) — one edition-aware SPA:
 the OSS node shows the **Local node · OSS** surfaces below; an EE fleet node lights up an
-extra **Fleet · EE** group. Screenshots are the OSS build against live data (real
-Anthropic + demo traces).
+extra **Fleet · EE** group. The images are evald 0.6.0 over a seeded demo store (three support-agent
+sessions, a RAG app, a ticket classifier across Anthropic, OpenAI, Gemini and a local model, with
+eval scores and human labels), taken by [`scripts/console-shots`](./scripts/console-shots/README.md),
+which retakes them the same way.
 
-| Overview — live spans, traces and scores, the ingest pipeline, eval scores by evaluator | Traces — trace list → span tree → span detail, with real `gen_ai.*` attributes and token usage |
+| Overview — spans, traces and scores at a glance, the ingest pipeline, eval scores by evaluator, cost by model, recent scores | Cost — tokens and spend per model, priced from the built-in table; also grouped by provider / service / user |
 |---|---|
-| [![evald console overview](./docs/assets/console-overview.png)](./docs/assets/console-overview.png) | [![evald console traces](./docs/assets/console-traces.png)](./docs/assets/console-traces.png) |
+| [![evald console overview](./docs/assets/console-overview.png)](./docs/assets/console-overview.png) | [![evald console cost](./docs/assets/console-cost.png)](./docs/assets/console-cost.png) |
 
-| Cost — token and spend attribution, grouped by model / provider / service / user | SQL console — read-only DataFusion over the `spans` ∪ `scores` tables |
+| Traces — trace list → span tree → span detail: `gen_ai.*` attributes, tokens and cost, scores on the span, the prompt and the reply | Sessions — agent sessions with trajectory columns (turns, steps, tool errors, repeated calls, a suspected loop), one opened to its turns |
 |---|---|
-| [![evald console cost](./docs/assets/console-cost.png)](./docs/assets/console-cost.png) | [![evald SQL console](./docs/assets/console-sql.png)](./docs/assets/console-sql.png) |
+| [![evald console traces](./docs/assets/console-traces.png)](./docs/assets/console-traces.png) | [![evald console sessions](./docs/assets/console-sessions.png)](./docs/assets/console-sessions.png) |
 
-*Evals*, *Scores*, *Review* (label a queue by hand, keyboard first, for `eval calibrate`) and
-account *Settings* round out the OSS group; **Tenants · Members · Billing · Audit · Fleet · Judge
-keys** appear on an EE fleet node. See [docs/INSTRUMENTATION.md](./docs/INSTRUMENTATION.md) to
-point your own app at it.
+| SQL console — read-only DataFusion over `spans` ∪ `scores`, saved queries, a join run | Scores — every score in one store, from evals, human review and the API |
+|---|---|
+| [![evald SQL console](./docs/assets/console-sql.png)](./docs/assets/console-sql.png) | [![evald console scores](./docs/assets/console-scores.png)](./docs/assets/console-scores.png) |
+
+*Evals* (runs compared as `eval compare` does), *Review* (label a queue by hand, keyboard first,
+for `eval calibrate`) and account *Settings* round out the OSS group; **Tenants · Members ·
+Billing · Audit · Fleet · Judge keys** appear on an EE fleet node. See
+[docs/INSTRUMENTATION.md](./docs/INSTRUMENTATION.md) to point your own app at it.
 
 ## What it is
 
@@ -122,7 +128,7 @@ docker run -d -p 127.0.0.1:4318:4318 -p 127.0.0.1:4317:4317 -v evald-data:/data 
 ```
 
 - **Windows:** `evald-x86_64-pc-windows-msvc.zip` from the [releases](https://github.com/lucheeseng827/evald/releases).
-- **A pinned version:** `… | sh -s -- --version v0.6.0`, or `--dir /usr/local/bin` for another location.
+- **A pinned version:** `… | sh -s -- --version v0.6.1`, or `--dir /usr/local/bin` for another location.
 - **Air-gapped or behind a mirror:** copy a release's files (`evald-<target>.tar.gz`, `SHA256SUMS`,
   `SHA256SUMS.sig`, `SHA256SUMS.pem`) to an internal store, then
   `EVALD_DOWNLOAD_BASE=<directory or URL> sh install.sh`.
@@ -288,7 +294,7 @@ curl -s localhost:4318/v1/sessions                       # the three sessions, r
 # kill -9 the server and start it again: everything is still there (fsynced before each ACK).
 ```
 
-**Gate CI on it:** `uses: lucheeseng827/evald@v0.6.0` with `config: evals/eval.yaml` installs a pinned
+**Gate CI on it:** `uses: lucheeseng827/evald@v0.6.1` with `config: evals/eval.yaml` installs a pinned
 evald, runs the eval, writes the JUnit report and the job summary, and fails the job when the gate
 does ([`docs/CONFIG.md` § The GitHub Action](./docs/CONFIG.md#the-github-action)).
 

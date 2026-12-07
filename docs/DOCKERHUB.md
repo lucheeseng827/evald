@@ -31,6 +31,7 @@ database, no Python.
 | Tag | Notes |
 |---|---|
 | `latest` | newest stable release |
+| `0.6.1` | fix: on Windows, `evald serve` starts on a fresh data-dir (0.6.0 failed with "Access is denied"), and writes metrics blocks and blobs |
 | `0.6.0` | from a failure back to a test: datasets cut from what failed, agent sessions judged on what they did, the `categorical` rail labelling failures by kind, PR feedback from CI, monitors, a review queue, MCP writes for coding agents, backup/restore and export; the LLM-serving metrics store (`POST /v1/metrics`, on-disk format 2 after `evald migrate`); price table refreshed |
 | `0.5.1` | fixes: `eval compare` no longer reads rounding noise as a variance, a symmetric bootstrap interval, `evald latency`'s server table, duplicate online-eval judges refused, the Helm ServiceMonitor; price table refreshed |
 | `0.5.0` | "your models" and "sovereign by proof": judge endpoints for a team's own vLLM / Ollama / llama.cpp server, `evald judge probe`, online sampled evals (`serve --online-eval`), vLLM request spans, one egress door with a ledger and `--offline`, model provenance, `evald replay` and non-inferiority `eval compare`, multilingual evals, an air-gap bundle, a single-node Helm chart, `judge` built in with `--build-arg FEATURES=judge`, a refreshed price table |

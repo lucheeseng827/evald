@@ -361,7 +361,7 @@ build time. `/v1/meta` isn't a gate; it only drives the console's edition badge.
 
 ```bash
 curl -s http://localhost:4318/v1/meta
-# -> {"edition":"oss","fleet":false,"judge":false,"version":"0.6.0","price_table":"9ab2a1fc@2026-12-06","semconv":"1.38.0"}
+# -> {"edition":"oss","fleet":false,"judge":false,"version":"0.6.1","price_table":"9ab2a1fc@2026-12-06","semconv":"1.38.0"}
 ```
 
 | Field | Meaning |

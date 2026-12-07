@@ -120,7 +120,11 @@ impl BlobStore {
             f.sync_all()?;
         }
         fs::rename(&tmp, path)?;
-        fs::File::open(&self.dir)?.sync_all()
+        // The directory entry, on Unix. Windows has no directory fsync (opening a directory as a
+        // file is refused there), and its rename is durable with the file's own flush above.
+        #[cfg(unix)]
+        fs::File::open(&self.dir)?.sync_all()?;
+        Ok(())
     }
 }
 
