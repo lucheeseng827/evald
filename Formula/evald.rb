@@ -2,28 +2,28 @@
 class Evald < Formula
   desc "Embedded OTel-native trace + eval store for LLM apps (single binary)"
   homepage "https://github.com/lucheeseng827/evald"
-  version "0.5.1"
+  version "0.6.0"
   license "Apache-2.0"
 
   on_macos do
     on_arm do
       url "https://github.com/lucheeseng827/evald/releases/download/v#{version}/evald-aarch64-apple-darwin.tar.gz"
-      sha256 "14d7f8ccb449d5a8cf0855e5416a0e3cb1cdbccf3e323b9fcb7f9f4c9b378681"
+      sha256 "4d34fafc9097dc9ccc640b1ab0ba02d4760987cb479d5294c22b06fe0d446c2c"
     end
     on_intel do
       url "https://github.com/lucheeseng827/evald/releases/download/v#{version}/evald-x86_64-apple-darwin.tar.gz"
-      sha256 "643d62f1c7f9a5104e068be1b857dec01136de30cc64865e0857e250afd25483"
+      sha256 "cdf8d99b1b9257be97a7d0f938fdf0a95ba75962b570b370afebb00144cbe03d"
     end
   end
 
   on_linux do
     on_arm do
       url "https://github.com/lucheeseng827/evald/releases/download/v#{version}/evald-aarch64-unknown-linux-musl.tar.gz"
-      sha256 "bbe7c009fdc818219027da7ef3bac010a57a38d1fc4c3743e11fc5047acc2a13"
+      sha256 "ade73778272a8a7cc9fb24d4333bc68174d6939583b4ba68e36a250397471c47"
     end
     on_intel do
       url "https://github.com/lucheeseng827/evald/releases/download/v#{version}/evald-x86_64-unknown-linux-musl.tar.gz"
-      sha256 "6558aa6f84a6895c00cbe66cdc05873bb5035dfe6f560bbb6f2a67160fae2c5c"
+      sha256 "797edaa41c55922aff0241f5f0b2f8d4163eb260fad4a1ef59f4a56a704dfb66"
     end
   end
 
