@@ -341,6 +341,61 @@ process's command line rides on every record as a resource attribute (`process.c
 and for `gemini -p "…"` that is the prompt; evald keeps no resource attribute but
 `service.name`, so it never reaches the store.
 
+### OpenCode
+
+OpenCode (2.3, the release read here) exports its traces, and its logs, over OTLP/HTTP JSON when
+the endpoint is set where it runs:
+
+```sh
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
+# export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer ${EVALD_TOKEN}"   # when evald runs with auth
+```
+
+What evald makes of it (`tests/opencode.rs`):
+
+- **Each model call** is OpenCode's `SessionStep.attempt` span: the model, the agent, the tokens
+  (with its cache reads) and a price from evald's table. OpenCode's own figure for it is kept
+  as `opencode.usage.cost_usd`.
+- **The `LLM.stream` span inside it** is the same call's provider stream, with no usage. evald
+  counted it as a second call with its usage missing; it is now set aside as a copy
+  (`evald.usage = "copy"`).
+- **`evald latency` times each call by its stream**, the model's own time. The attempt's span
+  also runs the tools its turn called (in the fixture, 2,186 ms for a 1,040 ms stream and a
+  1,120 ms tool), so it is not timed (`evald.timing = "turn"`; `"model"` on the stream).
+- **Each tool call** is a `Tool.execute` span, and every span carries the session (`session.id`),
+  so `evald sessions` shows a turn's calls and tools. `service.version` is the OpenCode release.
+- OpenCode 1.x's `experimental.openTelemetry` added the Vercel AI SDK's spans as well (the
+  `doStream` step is the call; the `streamText` around it reports usage only under `ai.usage.*`,
+  which evald does not count). 2.x ignores that setting.
+- Its log records are none evald maps: under `--logs genai` they are counted and dropped.
+
+These readings were checked against spans built from OpenCode's source at 2.3
+([`tests/fixtures/opencode/2.3-source`](../tests/fixtures/opencode/2.3-source/README.md)), not yet
+against a recording, so there is no `evald connect opencode`.
+
+### Cursor and Kiro
+
+Neither sends traces, so neither has a model call evald can read:
+
+- **Cursor** (Enterprise) exports **metrics and logs** from Cursor's servers, not your machine:
+  an admin sets a public HTTPS endpoint in Team Settings > OpenTelemetry Export, and Cursor
+  sends OTLP/HTTP protobuf to it. evald's metrics store takes LLM-serving metrics only
+  (`vllm:*`, DCGM and the like), so Cursor's are acknowledged and dropped unless named in
+  [`--metrics-allow`](./CONFIG.md#evald-serve); it maps none of Cursor's log events yet. With [`--logs all`](./CONFIG.md) they are kept as
+  zero-duration spans with their attributes (`cursor.api.request` carries a call's token counts,
+  queryable with `attr()`), but not as priced model calls. Mapping them waits on a recorded
+  export.
+- **Kiro** (Enterprise) sends no traces either. It exports, from AWS:
+  - **daily per-user totals** (credits, messages, conversations) as OTLP metrics, once a day,
+    with no call in them; evald's metrics store does not keep them unless they are named in
+    `--metrics-allow`, and a daily total is not what it is for;
+  - since 16 November 2026, for profiles in US East (N. Virginia) and Europe (Frankfurt),
+    **real-time events** as OTLP logs over HTTP/protobuf: a `kiro.chat.message` per model
+    request (`kiro.model.name`, `kiro.credits.used`, `kiro.response.duration_ms`, and the
+    user's email; no token counts) and a `kiro.tool.call` per finished tool call. evald maps
+    neither yet. With [`--logs all`](./CONFIG.md) they are kept as zero-duration spans with
+    their attributes, the email among them. Mapping them waits on a recorded export.
+
 ### Compatibility fixes these tools found
 
 Both were refusing data from any exporter that does the same, not only these tools:
@@ -350,6 +405,48 @@ Both were refusing data from any exporter that does the same, not only these too
 * **Empty values in OTLP/JSON.** Node's OTLP/HTTP-JSON exporters send `"value": {}` for an
   attribute left undefined. The JSON door refused such an export whole; it now reads an empty
   value as no value, as protobuf does.
+
+## n8n
+
+n8n exports its own traces over OTLP from **2.19.0**. Turn them on in the environment n8n starts
+with (or as an owner, in **Settings > OpenTelemetry**; the environment wins):
+
+```sh
+export N8N_OTEL_ENABLED=true
+export N8N_OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318   # evald's OTLP/HTTP port (n8n's
+                                                               # default); n8n adds /v1/traces
+export N8N_OTEL_TRACES_PRODUCTION_ONLY=false   # n8n >= 2.25.2: also trace runs from the editor
+# export N8N_OTEL_EXPORTER_OTLP_PROTOCOL=grpc  # n8n >= 2.39, with :4317; http/protobuf is the default
+# export N8N_OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer <token>"   # evald with --auth-token
+n8n start
+```
+
+In Docker or Compose, the same variables are `-e` or `environment:` entries.
+
+What evald makes of it (`tests/n8n.rs`):
+
+- **A workflow** is a `workflow.execute` span with a `node.execute` span per node, each carrying
+  the execution, workflow and project ids (`attr(raw_attributes_json, 'n8n.workflow.id')`).
+- **A chat-model node** is a model call: its model, tokens and a price.
+- **The legacy AI Agent node** reports the sum of its chat calls on its own span. evald keeps
+  that sum aside (`evald.usage = "aggregate"`), so the calls are counted once.
+- **A node connected as a tool** is a tool call under `gen_ai.tool.name`.
+- **A run a Wait node parked**, when it resumes, links to the parked segment
+  (`n8n.continuation.reason = resume`): a row of [`span_links`](./API.md#span-links).
+- **An agent of the Agents feature** (n8n ≥ 2.33) is an agent span with the Vercel AI SDK's model
+  calls and n8n's tool calls under it, all in the agent's thread as one session
+  (`evald sessions`). The catalog of the agent's tools that n8n puts in `gen_ai.prompt` is not
+  taken for its input.
+- **Versions:** `service.version` is the n8n release, so `evald cost --by version` splits spend by
+  n8n upgrade. A workflow's own version is `n8n.workflow.version_id` on its `workflow.execute`
+  span: `evald eval compare --by attr:n8n.workflow.version_id <a> <b>` compares the scores on
+  its traces and on the spans that carry the attribute. A score on a span without it, such as a
+  model call's, is left out.
+
+These readings were checked against spans built from n8n's tracer source at 2.47
+([`tests/fixtures/n8n/2.47-source`](../tests/fixtures/n8n/2.47-source/README.md)), not yet against
+a running n8n. So there is no `evald connect n8n`: `evald connect` prints only what was checked
+live against the tool.
 
 ---
 
@@ -413,6 +510,11 @@ Both dialects are accepted; set **one** family per concern.
   `evald.usage = "aggregate"`) and prices the model calls; otherwise every cost report would
   count the run twice. A `CLIENT` agent span (a remote agent, whose model calls leave no spans
   here) keeps its usage, and is priced.
+- **Span links.** A span's OTel links (a resumed workflow to the run that paused, a sub-agent or
+  a queued job to what started it) are kept with the span as `evald.links`, and the SQL view
+  `span_links` reads them back one row per link
+  ([API.md § Span links](./API.md#span-links)). Add one with your SDK's `links=` argument when
+  you start the span; a parent is still the right tool for a call made inside the same work.
 - **Operations.** `gen_ai.operation.name` decides the span's kind: `chat`, `text_completion`,
   `generate_content` are model calls; `execute_tool` a tool; `invoke_agent`, `create_agent` an
   agent; `retrieval`, `search_memory` a retriever; `embeddings` an embedding. Any other
@@ -437,6 +539,40 @@ every other attribute is kept as it was sent (and queryable,
 [API.md § Any attribute is queryable](./API.md#any-attribute-is-queryable)), and the scope's
 `schema_url` is kept as `otel.schema_url`. Raising the pin is a reviewed change with its own
 tests ([STABILITY.md](./STABILITY.md)).
+
+### Versions: cost and quality per release
+
+Tag what you deploy and evald splits cost and quality by it, with no SDK and no prompt registry.
+Prompts stay in git; the version a span ran is just an attribute.
+
+- **The app's version** is the OTel resource attribute `service.version`. The SDKs read resource
+  attributes from `OTEL_RESOURCE_ATTRIBUTES` (comma-separated with any others you set), so a
+  deploy sets it once; or set it on the SDK's `Resource` in code:
+
+  ```sh
+  export OTEL_RESOURCE_ATTRIBUTES="service.version=$(git describe --tags --always)"
+  ```
+
+  evald keeps it on each span at ingest (a resource's other attributes are dropped, as before),
+  unless the span carries a `service.version` of its own. Coding agents send theirs: a Claude
+  Code span says which Claude Code release made it. Spans ingested before 0.6 have none (evald
+  dropped it then, and nothing backfills it): `cost --by version` shows them as `(untagged)`,
+  and `eval compare --by version` leaves them out.
+- **A prompt's version**: put `gen_ai.prompt.version` on the span that used it (OpenInference's
+  `llm.prompt_template.version` is read too).
+- **Anything else** (a deploy ring, an experiment arm, a tenant's plan) is `attr:<key>`.
+
+Then:
+
+```sh
+evald cost --by version                                   # spend per release
+evald eval compare --by version 1.4.0 1.5.0 --fail-on-regression --significance
+evald eval compare --by prompt_version p3 p4
+```
+
+`eval compare --by` compares the scores stored on each version's traffic (online evals, human
+labels, the API), evaluator by evaluator, with Welch's test
+([CONFIG.md § Compare two versions](./CONFIG.md#compare-two-versions---by)).
 
 ### Agent frameworks
 
@@ -481,6 +617,55 @@ Model ids are matched exactly first, then after lowercasing, dropping a leading 
 (and a Bedrock `us.` / `eu.` region prefix), dropping `@date`, and removing trailing
 snapshot segments (`-20250929`, `-2024-08-06`, `-v1:0`, `-latest`). Words are never stripped
 (`gpt-4o-mini` does not fall back to `gpt-4o`).
+
+A span is priced by the model that answered (`gen_ai.response.model`) when the table knows it.
+Otherwise it is priced by the model it asked for (`gen_ai.request.model`, else
+`llm.model_name`): a server that answers under its weights' name (`local-weights-a7` for
+`qwen2.5-7b`) is still priced. A run's [judge budget](./CONFIG.md#budgets-and---resume) prices
+its calls the same way, so what a run spent equals what its `evald.judge` spans cost.
+
+### Service tiers: batch, flex, priority
+
+Providers price some requests apart from their list price: OpenAI's `flex` and `priority`
+processing and its Batch API at about half or double, Anthropic's batches at half. A span is
+priced at the rates of the tier it ran on, read from the first of these it carries:
+
+| Attribute | |
+|---|---|
+| `openai.response.service_tier` | the tier the response ran on (OpenAI conventions) |
+| `gen_ai.openai.response.service_tier` | the same, before the conventions' rename |
+| `openai.request.service_tier` | the tier the request asked for |
+| `gen_ai.openai.request.service_tier` | the same, before the rename |
+
+So the tier a response says it ran on wins over the one its request asked for (`auto`, or
+`priority` that fell back to `default`). `flex`, `priority` and `batch` are priced at their
+rates; `default`, `auto`, `scale` and anything else, or no attribute, is the standard tier.
+
+The rates are LiteLLM's `…_flex`, `…_priority` and `…_batches` keys, which the built-in table
+keeps for the input, output, cache and long-context rates of 749 models. A rate a tier does not
+list is the standard one: a priority request on a model with no priority cache rate pays the
+standard cache rate. A model with no rates for a tier is priced at its standard rates.
+`evald cost --price-table` re-prices by the same rule, from the attributes each span keeps.
+
+To price a request on another tier, set the attribute yourself, for example a Batch API job's
+results ingested as spans with `openai.response.service_tier=batch`.
+
+### Roll-ups agree with the calls
+
+`evald cost --by session` and `--by user`, `evald sessions`, and an eval run's `spent` (its
+manifest, and its stop records) each come to the sum over the distinct calls they cover. A span
+sent again after it was stored is one call: the hot tier holds one copy, and a hot copy hides
+its cold one. The tests that hold this: `cost::tests::session_and_user_roll_ups_equal_the_per_call_sums`
+and `tests/budget_resume.rs`.
+
+Two windows where a total counts a call twice, both known:
+
+- **SQL, `evald cost`**: a span flushed from two WAL segments (sent again across a flush) sits
+  in two cold blocks until a merge puts them in one. [`GET /v1/sql`](./API.md) counts both copies
+  until then; `evald sessions` already counts one.
+- **`/metrics`**: `evald_llm_cost_usd_total` is counted as each batch is committed, so a span
+  sent twice is counted twice. The same call reported on two signals (Claude Code's log event
+  and its trace span) is dropped at ingest and counted once.
 
 Cache reads and writes are priced at the model's cache rates (at the input rate when the
 table has none), requests above a model's long-context threshold (for example 200k input

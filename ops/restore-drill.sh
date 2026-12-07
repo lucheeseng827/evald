@@ -9,6 +9,8 @@
 # That is the durability claim (the WAL fsync is the ACK boundary) extended across a
 # backup. It is deliberately stronger than "the process starts": a restored store that
 # comes up and is quietly short a few thousand spans is the failure this exists to catch.
+# The metrics store rides along: a minute of vLLM metrics taken before the backup, closed by
+# the clean stop that precedes it, must come back row for row.
 #
 # It drills the documented procedure itself — docs/OPERATIONS.md § Backup & restore — not
 # a parallel path. A drill that exercises its own special-case code is testing the drill.
@@ -88,6 +90,32 @@ print(acked)
 PY
 }
 
+# Post one export of vLLM metrics stamped a second ago: a gauge and a counter. Prints the HTTP
+# status. The clean stop that follows closes their minute into a block.
+ingest_metrics() {
+  python3 - "$PORT" <<'PY'
+import json, sys, time, urllib.request
+port = int(sys.argv[1])
+now = str(time.time_ns() - 1_000_000_000)
+point = lambda v: {"timeUnixNano": now, "asDouble": v,
+                   "attributes": [{"key": "model_name", "value": {"stringValue": "drill"}}]}
+body = json.dumps({"resourceMetrics": [{
+    "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "vllm"}}]},
+    "scopeMetrics": [{"metrics": [
+        {"name": "vllm:num_requests_running", "gauge": {"dataPoints": [point(3)]}},
+        {"name": "vllm:kv_cache_usage_perc", "gauge": {"dataPoints": [point(0.4)]}}]}]}]}).encode()
+req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/metrics", body,
+                             {"Content-Type": "application/json"})
+with urllib.request.urlopen(req, timeout=10) as r:
+    print(r.status)
+PY
+}
+
+count_metrics() {
+  "$BIN" query "SELECT COUNT(*) AS n FROM metrics" --data-dir "$DATA" 2>/dev/null \
+    | python3 -c "import json,sys; print(json.load(sys.stdin)[0]['n'])"
+}
+
 count_spans() {
   # `evald query` prints a bare JSON array of rows on stdout; its tracing goes to stderr.
   "$BIN" query "SELECT COUNT(DISTINCT span_id) AS n FROM spans" --data-dir "$DATA" 2>/dev/null \
@@ -103,16 +131,24 @@ start
 ACKED_BEFORE="$(ingest 1 "$SPANS_BEFORE")"
 echo "ingested: $ACKED_BEFORE spans ACK'd before the backup"
 [ "$ACKED_BEFORE" -gt 0 ] || { echo "nothing was ACK'd — the drill proves nothing" >&2; exit 1; }
+[ "$(ingest_metrics)" = "200" ] || { echo "the metrics export was not ACK'd" >&2; exit 1; }
 
-# Cold backup: OPERATIONS.md's option 1, and the only one that needs no filesystem support.
-# Stopping first is what makes it consistent — the doc's warning against copying a live
-# directory file-by-file is the failure mode this ordering avoids.
+# Cold backup: OPERATIONS.md's option 1, `evald backup`. It refuses a store a running evald
+# holds, so first prove that, then stop: stopping is what makes it consistent.
+if "$BIN" backup --data-dir "$DATA" --to "$WORK/refused" >/dev/null 2>"$WORK/refused.err"; then
+  echo "FAIL: evald backup copied a store a running evald holds" >&2; exit 1
+fi
+grep -q "a running evald holds the store" "$WORK/refused.err" \
+  || { echo "FAIL: evald backup refused a held store, but not for holding it:" >&2; cat "$WORK/refused.err" >&2; exit 1; }
 stop
+METRICS_BEFORE="$(count_metrics)"
+echo "metrics:  $METRICS_BEFORE row(s) in closed minutes at the backup"
+[ "$METRICS_BEFORE" -gt 0 ] || { echo "FAIL: the clean stop closed no metrics minute" >&2; exit 1; }
 BACKUP_START=$(date +%s.%N)
-cp -a "$DATA" "$BACKUP"
+"$BIN" backup --data-dir "$DATA" --to "$BACKUP"
 BACKUP_SECS=$(python3 -c "print(f'{$(date +%s.%N) - $BACKUP_START:.2f}')")
 BACKUP_BYTES=$(du -sb "$BACKUP" | cut -f1)
-echo "backup:   $BACKUP_BYTES bytes in ${BACKUP_SECS}s (cold copy)"
+echo "backup:   $BACKUP_BYTES bytes in ${BACKUP_SECS}s (evald backup)"
 
 # ---- 2. Keep serving, so there is real post-backup data to lose ----------------------
 start
@@ -125,13 +161,16 @@ echo "live store before loss: $LIVE_TOTAL spans"
 # ---- 3. Lose the data dir, restore, recover -----------------------------------------
 rm -rf "$DATA"
 RESTORE_START=$(date +%s.%N)
-cp -a "$BACKUP" "$DATA"
+# Checks every file against the backup's manifest, writes the store, and opens it.
+"$BIN" restore --from "$BACKUP" --data-dir "$DATA"
 start                      # readiness is the end of recovery: WAL replay + orphan sweep
 RTO_SECS=$(python3 -c "print(f'{$(date +%s.%N) - $RESTORE_START:.2f}')")
 stop
 
 RECOVERED="$(count_spans)"
 echo "recovered: $RECOVERED spans"
+METRICS_RECOVERED="$(count_metrics)"
+echo "recovered: $METRICS_RECOVERED metric row(s)"
 
 # ---- 4. Assert the property ----------------------------------------------------------
 fail=0
@@ -144,6 +183,10 @@ if [ "$RECOVERED" -gt "$LIVE_TOTAL" ]; then
   echo "FAIL: recovered ($RECOVERED) exceeds what the live store held ($LIVE_TOTAL) — spans were duplicated." >&2
   fail=1
 fi
+if [ "$METRICS_RECOVERED" -ne "$METRICS_BEFORE" ]; then
+  echo "FAIL: the backup held $METRICS_BEFORE metric row(s); the restore has $METRICS_RECOVERED." >&2
+  fail=1
+fi
 LOST=$((LIVE_TOTAL - RECOVERED))
 
 cat <<EOF
@@ -152,8 +195,9 @@ cat <<EOF
 ACK'd before backup : $ACKED_BEFORE   (must all survive)
 recovered           : $RECOVERED
 lost                : $LOST   (post-backup writes — the RPO window, = backup age)
+metric rows         : $METRICS_RECOVERED of $METRICS_BEFORE   (must all survive)
 backup              : $BACKUP_BYTES bytes, ${BACKUP_SECS}s
-RTO                 : ${RTO_SECS}s   (copy back + open + WAL replay, to /readyz)
+RTO                 : ${RTO_SECS}s   (evald restore + open + WAL replay, to /readyz)
 EOF
 
 [ "$fail" -eq 0 ] || exit 1

@@ -42,12 +42,17 @@
 
 pub mod agent;
 pub mod auth;
+pub mod backup;
 pub mod blob;
+pub mod budget;
 pub mod calibrate;
 pub mod calls;
 pub mod claude_code;
 pub mod codex;
+#[cfg(test)]
+mod config_schema;
 pub mod connect;
+pub mod connect_mcp;
 pub mod cost;
 pub mod dataset;
 pub mod demo;
@@ -57,9 +62,12 @@ pub mod egress;
 pub mod endpoint;
 pub mod eval;
 pub mod evalevent;
+pub mod export;
+pub mod facet;
 pub mod gemini_cli;
 pub mod grpc;
 pub mod ingest;
+pub mod init;
 pub mod judge;
 pub mod junit;
 pub mod lang;
@@ -68,18 +76,30 @@ pub mod logs;
 pub mod mcp;
 pub mod metrics;
 pub mod model;
+pub mod monitor;
+pub mod mstore;
+pub mod n8n;
 pub mod normalize;
+/// Export to S3, S3-compatible stores and GCS (feature `objstore`).
+#[cfg(feature = "objstore")]
+pub mod objstore;
 pub mod online;
+pub mod opencode;
 pub mod price;
+/// Saved SQL queries: `<data_dir>/queries/<name>.sql`.
+pub mod queries;
 pub mod redact;
 pub mod replay;
 pub mod report;
+pub mod resume;
+pub mod review;
 pub mod rollup;
 pub mod sessions;
 pub mod sql;
 pub mod stats;
 pub mod store;
 pub mod suite;
+pub mod trajectory;
 pub mod ui;
 pub mod usage;
 pub mod vllm;

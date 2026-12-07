@@ -20,18 +20,24 @@ use std::path::Path;
 use crate::{Store, StoreConfig};
 
 /// The attribution dimension to group spend by.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dimension {
     Model,
     User,
     Session,
     Service,
     Provider,
+    /// A value read from each span's attributes: the app's or the prompt's version, or any
+    /// attribute ([`crate::facet`]).
+    Facet(crate::facet::Facet),
 }
 
 impl Dimension {
     /// Parse the `--by` value.
     pub fn parse(s: &str) -> anyhow::Result<Dimension> {
+        if let Some(facet) = crate::facet::Facet::parse(s)? {
+            return Ok(Dimension::Facet(facet));
+        }
         Ok(match s.to_ascii_lowercase().as_str() {
             "model" => Dimension::Model,
             "user" => Dimension::User,
@@ -39,30 +45,34 @@ impl Dimension {
             "service" => Dimension::Service,
             "provider" => Dimension::Provider,
             other => anyhow::bail!(
-                "unknown --by {other:?} (expected one of: model, user, session, service, provider)"
+                "unknown --by {other:?} (expected one of: model, user, session, service, \
+                 provider, {})",
+                crate::facet::FACETS_HELP
             ),
         })
     }
 
-    /// The `spans` column this dimension groups on.
-    fn column(self) -> &'static str {
+    /// The SQL over `spans` this dimension groups on: a column, or a facet's expression.
+    fn column(&self) -> String {
         match self {
-            Dimension::Model => "model",
-            Dimension::User => "user_id",
-            Dimension::Session => "session_id",
-            Dimension::Service => "service_name",
-            Dimension::Provider => "provider",
+            Dimension::Model => "model".into(),
+            Dimension::User => "user_id".into(),
+            Dimension::Session => "session_id".into(),
+            Dimension::Service => "service_name".into(),
+            Dimension::Provider => "provider".into(),
+            Dimension::Facet(f) => f.sql(),
         }
     }
 
     /// Human label for the report header.
-    fn label(self) -> &'static str {
+    fn label(&self) -> String {
         match self {
-            Dimension::Model => "model",
-            Dimension::User => "user",
-            Dimension::Session => "session",
-            Dimension::Service => "service",
-            Dimension::Provider => "provider",
+            Dimension::Model => "model".into(),
+            Dimension::User => "user".into(),
+            Dimension::Session => "session".into(),
+            Dimension::Service => "service".into(),
+            Dimension::Provider => "provider".into(),
+            Dimension::Facet(f) => f.label(),
         }
     }
 }
@@ -72,7 +82,7 @@ impl Dimension {
 /// testable without capturing stdout.
 pub async fn cost_rows(
     store: &Store,
-    dimension: Dimension,
+    dimension: &Dimension,
     limit: usize,
 ) -> anyhow::Result<Vec<serde_json::Value>> {
     let col = dimension.column();
@@ -99,7 +109,7 @@ pub async fn cost_rows(
 /// total, not the sum of only the displayed (possibly limited) buckets. Also returns the total
 /// number of attribution groups (to report truncation) and how many spans lack `cost_usd` (to
 /// mark the total partial). Returns one JSON row.
-async fn grand_total(store: &Store, dimension: Dimension) -> anyhow::Result<serde_json::Value> {
+async fn grand_total(store: &Store, dimension: &Dimension) -> anyhow::Result<serde_json::Value> {
     let col = dimension.column();
     // groups = distinct non-null values + 1 for the NULL/untagged bucket if any exists. Counting
     // DISTINCT COALESCE(...) would fold a real '(untagged)' value into the NULL count and
@@ -129,10 +139,11 @@ const REPRICE_MAX_GROUPS: usize = 1_000_000;
 /// `evald cost` — open the store, run the attribution report, print it. With `price_table`, the
 /// costs are re-priced from the stored token counts under that table (layered over the baseline).
 pub async fn cost_command(
-    dimension: Dimension,
+    dimension: &Dimension,
     data_dir: &Path,
     limit: usize,
     price_table: Option<&Path>,
+    as_json: bool,
 ) -> anyhow::Result<()> {
     let store = Store::open(
         data_dir,
@@ -142,25 +153,72 @@ pub async fn cost_command(
         },
     )
     .map_err(|e| anyhow::anyhow!("opening store at {}: {e}", data_dir.display()))?;
-    let (rows, total) = match price_table {
+    let (rows, total, repriced) = match price_table {
         None => (
             cost_rows(&store, dimension, limit).await?,
             grand_total(&store, dimension).await?,
+            None,
         ),
         Some(path) => {
             let table = crate::price::PriceTable::load_over_baseline(path)?;
             crate::price::warn_if_stale(&table);
-            let out = reprice(&store, dimension, limit, &table).await?;
-            println!(
-                "\nre-priced under table {} ({} models); stored spans are unchanged",
-                table.version,
-                table.len()
-            );
-            out
+            let (rows, total) = reprice(&store, dimension, limit, &table).await?;
+            (rows, total, Some((table.version.clone(), table.len())))
         }
     };
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&cost_json(dimension, &rows, &total, repriced))?
+        );
+        return Ok(());
+    }
+    if let Some((version, models)) = &repriced {
+        println!("\nre-priced under table {version} ({models} models); stored spans are unchanged");
+    }
     print_report(dimension, &rows, &total);
     Ok(())
+}
+
+/// `evald cost --json`: the rows and the total the table is printed from, with counts as
+/// numbers. `cost_usd` is `null` where no span of the row had a cost; `missing_cost` counts
+/// the spans without one, so a cost beside a non-zero `missing_cost` understates spend.
+/// `groups` is how many groups there are in all, of which `rows` holds the top `--limit`.
+pub fn cost_json(
+    dimension: &Dimension,
+    rows: &[serde_json::Value],
+    total: &serde_json::Value,
+    repriced: Option<(String, usize)>,
+) -> serde_json::Value {
+    let count = |v: &serde_json::Value| json_i64(v);
+    let tokens = |v: &serde_json::Value| (!v.is_null()).then(|| json_i64(v));
+    let rows: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "attribution": r["attribution"],
+                "spans": count(&r["spans"]),
+                "tokens": tokens(&r["tokens"]),
+                "cost_usd": r["cost_usd"].as_f64(),
+                "missing_cost": count(&r["missing_cost"]),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "by": dimension.label(),
+        "rows": rows,
+        "total": {
+            "spans": count(&total["spans"]),
+            "tokens": tokens(&total["tokens"]),
+            "cost_usd": total["cost_usd"].as_f64(),
+            "missing_cost": count(&total["missing_cost"]),
+            "groups": count(&total["groups"]),
+        },
+        "repriced_under": repriced.map(|(version, models)| serde_json::json!({
+            "version": version,
+            "models": models,
+        })),
+    })
 }
 
 /// One row per distinct usage shape (attribution, model, token counts, cost, flags) among the
@@ -182,13 +240,33 @@ async fn usage_shapes(
         .join(" AND ");
     // Group by the usage shape so identical requests collapse to one row: the number of rows
     // is the number of DISTINCT (model, token counts), not the number of spans.
+    // The service tier the span ran on, and the model it asked for, price it as at ingest
+    // (`price::derive`).
+    let tier = crate::price::service_tier_sql();
+    // One column per requested-model attribute, so each is tried in turn, as at ingest.
+    let requested = crate::price::requested_model_sql();
+    let requested_cols = (0..requested.len())
+        .map(|i| format!("requested_model_{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let requested_exprs = requested
+        .iter()
+        .enumerate()
+        .map(|(i, e)| format!("{e} AS requested_model_{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let group_by = (1..=13 + requested.len())
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
     let sql = format!(
         r#"SELECT attribution, model, prompt_tokens, completion_tokens, total_tokens,
                   cache_read_tokens, cache_write_tokens, reasoning_tokens, cost_usd,
-                  derived, cache_excl, reasoning_add, COUNT(*) AS n
+                  derived, cache_excl, reasoning_add, service_tier, {requested_cols},
+                  COUNT(*) AS n
            FROM (SELECT {col} AS attribution, model, prompt_tokens, completion_tokens,
                         total_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
-                        cost_usd,
+                        cost_usd, {tier} AS service_tier, {requested_exprs},
                         CASE WHEN cost_usd IS NOT NULL AND {not_reported}
                              THEN 1 ELSE 0 END AS derived,
                         CASE WHEN raw_attributes_json LIKE '%"evald.cost.basis":"%cache_excl%'
@@ -196,7 +274,7 @@ async fn usage_shapes(
                         CASE WHEN raw_attributes_json LIKE '%"evald.cost.basis":"%reasoning_add%'
                              THEN 1 ELSE 0 END AS reasoning_add
                  FROM spans WHERE {filter})
-           GROUP BY 1,2,3,4,5,6,7,8,9,10,11,12"#
+           GROUP BY {group_by}"#
     );
     let resp = crate::sql::query(store, &sql, REPRICE_MAX_GROUPS).await?;
     if resp.truncated {
@@ -248,7 +326,7 @@ fn shape_basis(
 /// [`cost_rows`] plus the grand total, so [`print_report`] renders either.
 pub async fn reprice(
     store: &Store,
-    dimension: Dimension,
+    dimension: &Dimension,
     limit: usize,
     table: &crate::price::PriceTable,
 ) -> anyhow::Result<(Vec<serde_json::Value>, serde_json::Value)> {
@@ -263,7 +341,7 @@ pub async fn reprice(
     }
     let mut groups: std::collections::BTreeMap<String, Acc> = Default::default();
     let mut all = Acc::default();
-    for r in &usage_shapes(store, dimension.column(), "TRUE").await? {
+    for r in &usage_shapes(store, &dimension.column(), "TRUE").await? {
         let n = json_i64(&r["n"]);
         let key = r["attribution"]
             .as_str()
@@ -280,9 +358,15 @@ pub async fn reprice(
                 if tokens.prompt.is_none() && tokens.completion.is_none() {
                     return None;
                 }
-                let (_, price) = table.lookup(m)?;
+                let requested: Vec<&str> = (0..crate::price::REQUESTED_MODEL_ATTRIBUTES.len())
+                    .filter_map(|i| r.get(format!("requested_model_{i}"))?.as_str())
+                    .collect();
+                let (_, price) = crate::price::lookup_for(table, m, &requested)?;
+                let tier = crate::price::ServiceTier::parse(
+                    r["service_tier"].as_str().unwrap_or_default(),
+                );
                 Some(price_tokens(
-                    price,
+                    price.for_tier(tier),
                     &tokens,
                     shape_basis(r, &tokens, derived),
                 ))
@@ -330,7 +414,7 @@ fn sql_in(models: &[String]) -> String {
 
 /// One row of [`reprice_as`]: a group's model calls, what they cost as stored, and what the same
 /// tokens cost at the hosted model's list price.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct AsHostedRow {
     pub attribution: String,
     pub calls: i64,
@@ -349,7 +433,7 @@ pub struct AsHostedRow {
 /// stored for it. Groups by `dimension`; the last row is the total.
 pub async fn reprice_as(
     store: &Store,
-    dimension: Dimension,
+    dimension: &Dimension,
     limit: usize,
     table: &crate::price::PriceTable,
     hosted: &str,
@@ -377,7 +461,7 @@ pub async fn reprice_as(
         no_tokens: 0,
     };
     let mut total = blank("TOTAL");
-    for r in &usage_shapes(store, dimension.column(), &filter).await? {
+    for r in &usage_shapes(store, &dimension.column(), &filter).await? {
         let n = json_i64(&r["n"]);
         let key = r["attribution"]
             .as_str()
@@ -412,7 +496,7 @@ pub async fn reprice_as(
     Ok(rows)
 }
 
-fn print_as_hosted(dimension: Dimension, hosted: &str, price: (f64, f64), rows: &[AsHostedRow]) {
+fn print_as_hosted(dimension: &Dimension, hosted: &str, price: (f64, f64), rows: &[AsHostedRow]) {
     let col = format!("as {}", truncate(hosted, 20));
     println!(
         "\nevald cost — model calls by {}, priced as {hosted} (${:.2} / ${:.2} per 1M input / output)",
@@ -489,17 +573,14 @@ pub struct GpuRate {
     pub output_per_token: f64,
 }
 
-/// [`GpuRate`] for `models` over the `window` ending at `now_unix_nano`.
-#[allow(clippy::too_many_arguments)]
-pub async fn gpu_rate(
-    store: &Store,
+/// The checks both `gpu-rate` modes make; the window in nanoseconds.
+fn gpu_rate_args(
     models: &[String],
     window: std::time::Duration,
-    now_unix_nano: u64,
     gpus: u32,
     gpu_hour_usd: f64,
     output_ratio: f64,
-) -> anyhow::Result<GpuRate> {
+) -> anyhow::Result<u64> {
     anyhow::ensure!(
         !models.is_empty(),
         "name the model(s) these GPUs serve with --model"
@@ -515,6 +596,21 @@ pub async fn gpu_rate(
     );
     let window_ns = window.as_nanos().min(u64::MAX as u128) as u64;
     anyhow::ensure!(window_ns > 0, "--since must be a positive window");
+    Ok(window_ns)
+}
+
+/// [`GpuRate`] for `models` over the `window` ending at `now_unix_nano`.
+#[allow(clippy::too_many_arguments)]
+pub async fn gpu_rate(
+    store: &Store,
+    models: &[String],
+    window: std::time::Duration,
+    now_unix_nano: u64,
+    gpus: u32,
+    gpu_hour_usd: f64,
+    output_ratio: f64,
+) -> anyhow::Result<GpuRate> {
+    let window_ns = gpu_rate_args(models, window, gpus, gpu_hour_usd, output_ratio)?;
     let cutoff = now_unix_nano.saturating_sub(window_ns);
     let sql = format!(
         "SELECT COUNT(*) AS calls, SUM(prompt_tokens) AS input, SUM(completion_tokens) AS output, \
@@ -584,6 +680,328 @@ pub fn gpu_rate_overlay(r: &GpuRate) -> serde_json::Value {
                 "output_cost_per_token": r.output_per_token,
             }),
         );
+    }
+    serde_json::Value::Object(out)
+}
+
+/// One model's part of a GPU bill spread by measured busy time ([`gpu_rate_measured`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeasuredModel {
+    pub model: String,
+    pub calls: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// The busy GPU-hours spread to this model: each minute's, by its share of the listed
+    /// models' call time in flight in that minute.
+    pub busy_gpu_hours: f64,
+    /// Its busy GPU-hours over every listed model's, in `[0, 1]`: its part of the bill.
+    pub share: f64,
+    /// `share` × the bill.
+    pub cost_usd: f64,
+    /// Its own rate: its cost over its tokens. `None` when its calls carry no token counts.
+    pub input_per_token: Option<f64>,
+    pub output_per_token: Option<f64>,
+}
+
+/// One GPU as DCGM reported it in the window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeasuredGpu {
+    /// The exporter's `host` column (its `server.address`, as a Collector scrapes it).
+    pub host: String,
+    /// DCGM's `gpu` label, the device index; `-` when it sent none.
+    pub gpu: String,
+    /// The hours it reported a busy share in: one minute for each minute, and for the window's
+    /// first and last minutes the part of them inside the window.
+    pub reported_gpu_hours: f64,
+    pub busy_gpu_hours: f64,
+}
+
+/// A GPU bill spread over the models these GPUs serve by their measured busy time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeasuredRate {
+    pub window_hours: f64,
+    pub gpus: u32,
+    pub gpu_hour_usd: f64,
+    /// `gpus × window_hours × gpu_hour_usd`. The models' costs sum to it.
+    pub gpu_cost_usd: f64,
+    pub output_ratio: f64,
+    /// Each GPU DCGM reported in the window, busiest first.
+    pub gpus_reported: Vec<MeasuredGpu>,
+    /// The share of the window's minutes some GPU reported a busy share in, in `[0, 1]`.
+    pub coverage: f64,
+    /// Busy GPU-hours, every GPU.
+    pub busy_gpu_hours: f64,
+    /// Busy GPU-hours in minutes when none of the models had a call in flight. They are spread
+    /// with the idle time.
+    pub unattributed_gpu_hours: f64,
+    /// Costliest first.
+    pub models: Vec<MeasuredModel>,
+}
+
+/// Most rows one of [`gpu_rate_measured`]'s aggregates may return: a minute per row for 30 days
+/// is 43,200, and its call groups are fewer than its calls.
+const MEASURED_MAX_ROWS: usize = 10_000_000;
+
+async fn all_rows(
+    ctx: &datafusion::prelude::SessionContext,
+    sql: &str,
+) -> anyhow::Result<Vec<serde_json::Value>> {
+    let r = crate::sql::run(ctx, sql, MEASURED_MAX_ROWS).await?;
+    anyhow::ensure!(
+        !r.truncated,
+        "more than {MEASURED_MAX_ROWS} rows to spread the GPU bill over: use a shorter --since"
+    );
+    Ok(r.rows)
+}
+
+/// [`MeasuredRate`] for `models` over the `window` ending at `now_unix_nano`: the bill for `gpus`
+/// GPUs at `gpu_hour_usd` an hour, spread over the models by the GPUs' measured busy time.
+///
+/// - **Busy.** Each GPU's busy share in each minute, from DCGM ([`crate::latency::gpu_busy_sql`],
+///   the minute's last sample), summed over the GPUs: busy GPU-minutes.
+/// - **Whose.** A minute's busy GPU-minutes go to the listed models by their calls' time in
+///   flight in that minute: each call's duration, clipped to the minute and the window, as
+///   `evald latency` times it. Calls of models not listed (a hosted API's) take no share: these
+///   GPUs did not serve them.
+/// - **The bill.** Idle time, and busy time in minutes when no listed model had a call in
+///   flight, are spread the same way: a model's cost is the bill times its share of the busy
+///   time the models were given. So the costs sum to the bill.
+#[allow(clippy::too_many_arguments)]
+pub async fn gpu_rate_measured(
+    store: &Store,
+    models: &[String],
+    window: std::time::Duration,
+    now_unix_nano: u64,
+    gpus: u32,
+    gpu_hour_usd: f64,
+    output_ratio: f64,
+) -> anyhow::Result<MeasuredRate> {
+    const MINUTE_NS: i64 = 60_000_000_000;
+    let window_ns = gpu_rate_args(models, window, gpus, gpu_hour_usd, output_ratio)?;
+    let mut names: Vec<String> = Vec::new();
+    for m in models {
+        if !names.contains(m) {
+            names.push(m.clone());
+        }
+    }
+    let now = now_unix_nano.min(i64::MAX as u64) as i64;
+    let cutoff = now
+        .saturating_sub(window_ns.min(i64::MAX as u64) as i64)
+        .max(0);
+    let (first_minute, last_minute) = (cutoff / MINUTE_NS, (now - 1).max(0) / MINUTE_NS);
+    let window_hours = window.as_secs_f64() / 3600.0;
+    let ctx = crate::sql::context(store).await?;
+    let f = |v: &serde_json::Value| v.as_f64().unwrap_or(0.0);
+
+    // Busy GPU-minutes in each minute, and each GPU's over the window. The window's first and
+    // last minutes count for the part of them inside it, as the calls are clipped to it: a window
+    // from 12:00:30 takes half of 12:00's busy time.
+    let overlap = |minute: i64| {
+        let (lo, hi) = (minute * MINUTE_NS, (minute + 1) * MINUTE_NS);
+        (hi.min(now) - lo.max(cutoff)).max(0) as f64 / MINUTE_NS as f64
+    };
+    let weight = format!(
+        "CASE WHEN minute_unix = {} THEN {:?} WHEN minute_unix = {} THEN {:?} ELSE 1.0 END",
+        first_minute * 60,
+        overlap(first_minute),
+        last_minute * 60,
+        overlap(last_minute)
+    );
+    let per_gpu = crate::latency::gpu_busy_sql("gauge_last", first_minute * 60);
+    let busy = format!(
+        "(CASE WHEN busy > 1.0 THEN 1.0 WHEN busy < 0.0 THEN 0.0 ELSE busy END) * ({weight})"
+    );
+    let reported = format!(
+        "busy IS NOT NULL AND NOT isnan(busy) AND minute_unix <= {}",
+        last_minute * 60
+    );
+    let by_minute = all_rows(
+        &ctx,
+        &format!(
+            "SELECT minute_unix, SUM({busy}) AS busy, MAX({weight}) AS weight FROM ({per_gpu}) \
+             WHERE {reported} GROUP BY minute_unix ORDER BY minute_unix"
+        ),
+    )
+    .await?;
+    anyhow::ensure!(
+        !by_minute.is_empty(),
+        "no GPU busy time from DCGM in the last {window_hours:.1} h: --measured reads dcgm-exporter's \
+         metrics, through a Collector's metrics pipeline (docs/INFERENCE-SERVERS.md § Server \
+         state). Without them, drop --measured for the rate at this traffic"
+    );
+    let by_gpu = all_rows(
+        &ctx,
+        &format!(
+            "SELECT host, gpu, SUM({weight}) AS reported_minutes, SUM({busy}) AS busy FROM ({per_gpu}) \
+             WHERE {reported} GROUP BY resource, host, gpu ORDER BY busy DESC, host, gpu"
+        ),
+    )
+    .await?;
+
+    // Each listed model's call time in flight in each minute of the window. A call is grouped by
+    // its first and last minute: its time in the first, in the last, and a whole minute in each
+    // between.
+    let span_minutes = (last_minute - first_minute + 1).max(1) as usize;
+    let mut in_flight = vec![vec![0.0f64; span_minutes]; names.len()];
+    let calls = all_rows(
+        &ctx,
+        &format!(
+            "WITH c AS ( \
+               SELECT model, \
+                      CASE WHEN start_unix_nano < {cutoff} THEN {cutoff} \
+                           ELSE CAST(start_unix_nano AS BIGINT) END AS s, \
+                      CASE WHEN end_unix_nano > {now} THEN {now} \
+                           ELSE CAST(end_unix_nano AS BIGINT) END AS e \
+               FROM spans \
+               WHERE {} AND model IN ({}) AND end_unix_nano > {cutoff} \
+                 AND start_unix_nano < {now}), \
+             p AS ( \
+               SELECT model, s, e, CAST(s / {MINUTE_NS} AS BIGINT) AS sm, \
+                      CAST((e - 1) / {MINUTE_NS} AS BIGINT) AS em \
+               FROM c WHERE e > s) \
+             SELECT model, sm, em, COUNT(*) AS n, \
+                    SUM(CASE WHEN sm = em THEN e - s ELSE (sm + 1) * {MINUTE_NS} - s END) \
+                      AS first_ns, \
+                    SUM(CASE WHEN sm = em THEN 0 ELSE e - em * {MINUTE_NS} END) AS last_ns \
+             FROM p GROUP BY model, sm, em",
+            crate::latency::timed_predicate(),
+            sql_in(&names)
+        ),
+    )
+    .await?;
+    // Whole minutes between a call's first and last go through a difference array.
+    let mut between = vec![vec![0.0f64; span_minutes]; names.len()];
+    let at = |minute: i64| (minute - first_minute).clamp(0, span_minutes as i64 - 1) as usize;
+    for r in &calls {
+        let Some(k) = names
+            .iter()
+            .position(|m| Some(m.as_str()) == r["model"].as_str())
+        else {
+            continue;
+        };
+        let (sm, em) = (f(&r["sm"]) as i64, f(&r["em"]) as i64);
+        in_flight[k][at(sm)] += f(&r["first_ns"]);
+        if em > sm {
+            in_flight[k][at(em)] += f(&r["last_ns"]);
+            if em > sm + 1 {
+                let whole = f(&r["n"]) * MINUTE_NS as f64;
+                between[k][at(sm + 1)] += whole;
+                between[k][at(em)] -= whole;
+            }
+        }
+    }
+    for (k, diff) in between.iter().enumerate() {
+        let mut run = 0.0;
+        for (i, d) in diff.iter().enumerate() {
+            run += d;
+            in_flight[k][i] += run;
+        }
+    }
+
+    // Each minute's busy GPU-minutes, by the models' share of the time in flight in it.
+    let mut busy_of = vec![0.0f64; names.len()];
+    let (mut busy_minutes, mut unattributed) = (0.0, 0.0);
+    for r in &by_minute {
+        let b = f(&r["busy"]);
+        busy_minutes += b;
+        let i = at(f(&r["minute_unix"]) as i64 / 60);
+        let total: f64 = in_flight.iter().map(|t| t[i]).sum();
+        if total > 0.0 {
+            for (k, t) in in_flight.iter().enumerate() {
+                busy_of[k] += b * t[i] / total;
+            }
+        } else {
+            unattributed += b;
+        }
+    }
+    let attributed: f64 = busy_of.iter().sum();
+    anyhow::ensure!(
+        attributed > 0.0,
+        "the GPUs reported no busy time while {} had a call in flight in the last {window_hours:.1} h: \
+         nothing to spread the bill by (check the model names with `evald cost --by model`)",
+        names.join(", ")
+    );
+
+    let tokens = all_rows(
+        &ctx,
+        &format!(
+            "SELECT model, COUNT(*) AS calls, SUM(prompt_tokens) AS input, \
+                    SUM(completion_tokens) AS output \
+             FROM spans WHERE {} AND model IN ({}) AND start_unix_nano >= {cutoff} \
+               AND start_unix_nano < {now} \
+             GROUP BY model",
+            crate::latency::LLM_PREDICATE,
+            sql_in(&names)
+        ),
+    )
+    .await?;
+    let gpu_cost_usd = f64::from(gpus) * window_hours * gpu_hour_usd;
+    let mut out: Vec<MeasuredModel> = names
+        .iter()
+        .zip(&busy_of)
+        .map(|(model, busy)| {
+            let row = tokens.iter().find(|r| r["model"].as_str() == Some(model));
+            let n = |k: &str| row.map_or(0, |r| f(&r[k]).max(0.0) as u64);
+            let (input, output) = (n("input"), n("output"));
+            let share = busy / attributed;
+            let cost_usd = gpu_cost_usd * share;
+            let weighted = input as f64 + output_ratio * output as f64;
+            let input_per_token = (weighted > 0.0).then(|| cost_usd / weighted);
+            MeasuredModel {
+                model: model.clone(),
+                calls: n("calls"),
+                input_tokens: input,
+                output_tokens: output,
+                busy_gpu_hours: busy / 60.0,
+                share,
+                cost_usd,
+                input_per_token,
+                output_per_token: input_per_token.map(|r| r * output_ratio),
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.cost_usd
+            .total_cmp(&a.cost_usd)
+            .then(a.model.cmp(&b.model))
+    });
+    Ok(MeasuredRate {
+        window_hours,
+        gpus,
+        gpu_hour_usd,
+        gpu_cost_usd,
+        output_ratio,
+        gpus_reported: by_gpu
+            .iter()
+            .map(|r| MeasuredGpu {
+                host: r["host"].as_str().unwrap_or("?").to_string(),
+                gpu: r["gpu"].as_str().unwrap_or("-").to_string(),
+                reported_gpu_hours: f(&r["reported_minutes"]) / 60.0,
+                busy_gpu_hours: f(&r["busy"]) / 60.0,
+            })
+            .collect(),
+        coverage: (by_minute.iter().map(|r| f(&r["weight"])).sum::<f64>() * MINUTE_NS as f64
+            / window_ns as f64)
+            .min(1.0),
+        busy_gpu_hours: busy_minutes / 60.0,
+        unattributed_gpu_hours: unattributed / 60.0,
+        models: out,
+    })
+}
+
+/// A price-table overlay entry for each model with a measured rate.
+pub fn measured_overlay(r: &MeasuredRate) -> serde_json::Value {
+    let mut out = serde_json::Map::new();
+    for m in &r.models {
+        if let (Some(input), Some(output)) = (m.input_per_token, m.output_per_token) {
+            out.insert(
+                m.model.clone(),
+                serde_json::json!({
+                    "input_cost_per_token": input,
+                    "output_cost_per_token": output,
+                }),
+            );
+        }
     }
     serde_json::Value::Object(out)
 }
@@ -774,6 +1192,7 @@ pub async fn gpu_rate_command(
     gpus: u32,
     gpu_hour_usd: f64,
     output_ratio: f64,
+    measured: bool,
 ) -> anyhow::Result<()> {
     let store = Store::open(
         data_dir,
@@ -786,6 +1205,19 @@ pub async fn gpu_rate_command(
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as u64);
+    if measured {
+        let r = gpu_rate_measured(
+            &store,
+            models,
+            window,
+            now,
+            gpus,
+            gpu_hour_usd,
+            output_ratio,
+        )
+        .await?;
+        return print_measured(&r);
+    }
     let r = gpu_rate(
         &store,
         models,
@@ -839,14 +1271,121 @@ pub async fn gpu_rate_command(
     Ok(())
 }
 
+/// `evald cost gpu-rate --measured`'s report.
+fn print_measured(r: &MeasuredRate) -> anyhow::Result<()> {
+    let names: Vec<&str> = r.models.iter().map(|m| m.model.as_str()).collect();
+    let paid_gpu_hours = f64::from(r.gpus) * r.window_hours;
+    println!(
+        "\nevald cost gpu-rate --measured — {} over the last {:.1} h",
+        names.join(", "),
+        r.window_hours
+    );
+    println!(
+        "  GPUs          : {} × ${:.2}/h × {:.1} h = ${:.2}",
+        r.gpus, r.gpu_hour_usd, r.window_hours, r.gpu_cost_usd
+    );
+    println!(
+        "  measured      : {} GPU(s) in DCGM, {:.0}% of the window; busy {:.2} of {:.1} \
+         GPU-hours paid ({:.0}%)",
+        r.gpus_reported.len(),
+        r.coverage * 100.0,
+        r.busy_gpu_hours,
+        paid_gpu_hours,
+        r.busy_gpu_hours / paid_gpu_hours * 100.0
+    );
+    println!(
+        "\n{:<32} {:>8} {:>11} {:>7} {:>11} {:>12} {:>12}",
+        "model", "calls", "busy GPU-h", "share", "cost_usd", "$/1M input", "$/1M output"
+    );
+    let per_m = |v: Option<f64>| v.map_or_else(|| "-".to_string(), |r| format!("${:.4}", r * 1e6));
+    for m in &r.models {
+        println!(
+            "{:<32} {:>8} {:>11.2} {:>6.1}% {:>11} {:>12} {:>12}",
+            truncate(&m.model, 32),
+            m.calls,
+            m.busy_gpu_hours,
+            m.share * 100.0,
+            format!("${:.2}", m.cost_usd),
+            per_m(m.input_per_token),
+            per_m(m.output_per_token)
+        );
+    }
+    let sum = |f: fn(&MeasuredModel) -> f64| r.models.iter().map(f).sum::<f64>();
+    println!(
+        "{:<32} {:>8} {:>11.2} {:>6.1}% {:>11}",
+        "TOTAL",
+        r.models.iter().map(|m| m.calls).sum::<u64>(),
+        sum(|m| m.busy_gpu_hours),
+        sum(|m| m.share) * 100.0,
+        format!("${:.2}", sum(|m| m.cost_usd))
+    );
+    println!(
+        "\n{:<32} {:>11} {:>11} {:>7}",
+        "GPU", "reported h", "busy h", "busy"
+    );
+    for g in &r.gpus_reported {
+        let hours = g.reported_gpu_hours;
+        println!(
+            "{:<32} {:>11.2} {:>11.2} {:>6.0}%",
+            truncate(&format!("{} gpu {}", g.host, g.gpu), 32),
+            hours,
+            g.busy_gpu_hours,
+            g.busy_gpu_hours / hours.max(f64::MIN_POSITIVE) * 100.0
+        );
+    }
+    if r.unattributed_gpu_hours > 0.1 * r.busy_gpu_hours {
+        println!(
+            "\nnote: {:.0}% of the busy time had none of these models' calls in flight, so it is \
+             spread with the idle time. It is traffic evald did not see, or a model these GPUs \
+             also serve: name every one with --model.",
+            r.unattributed_gpu_hours / r.busy_gpu_hours * 100.0
+        );
+    }
+    if r.gpus_reported.len() != r.gpus as usize {
+        println!(
+            "\nnote: DCGM reported {} GPU(s), and the bill is for --gpus {}. The split is by the \
+             reported GPUs' busy time; the bill is what --gpus says.",
+            r.gpus_reported.len(),
+            r.gpus
+        );
+    }
+    if r.coverage < 0.9 {
+        println!(
+            "\nnote: DCGM reported {:.0}% of the window's minutes. The split is from those \
+             minutes; the bill is the whole window's.",
+            r.coverage * 100.0
+        );
+    }
+    let untokened: Vec<&str> = r
+        .models
+        .iter()
+        .filter(|m| m.input_per_token.is_none())
+        .map(|m| m.model.as_str())
+        .collect();
+    if !untokened.is_empty() {
+        println!(
+            "\nnote: no token counts for {}: a cost, but no rate.",
+            untokened.join(", ")
+        );
+    }
+    println!(
+        "\nEach model's cost is the bill times its share of the busy time while it had calls in \
+         flight, so the costs sum to the bill: idle time is spread the same way. Add the rates to \
+         your --price-table overlay:\n{}",
+        serde_json::to_string_pretty(&measured_overlay(r))?
+    );
+    Ok(())
+}
+
 /// `evald cost --reprice-as`: open the store and print what the traffic would have cost hosted.
 pub async fn reprice_as_command(
-    dimension: Dimension,
+    dimension: &Dimension,
     data_dir: &Path,
     limit: usize,
     price_table: Option<&Path>,
     hosted: &str,
     models: &[String],
+    as_json: bool,
 ) -> anyhow::Result<()> {
     let store = Store::open(
         data_dir,
@@ -867,11 +1406,26 @@ pub async fn reprice_as_command(
         .expect("checked by reprice_as")
         .1
         .base_rates();
+    if as_json {
+        let (total, groups) = rows.split_last().expect("the total row");
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "by": dimension.label(),
+                "as": hosted,
+                "input_usd_per_million": price.0 * 1e6,
+                "output_usd_per_million": price.1 * 1e6,
+                "rows": groups,
+                "total": total,
+            }))?
+        );
+        return Ok(());
+    }
     print_as_hosted(dimension, hosted, price, &rows);
     Ok(())
 }
 
-fn print_report(dimension: Dimension, rows: &[serde_json::Value], total: &serde_json::Value) {
+fn print_report(dimension: &Dimension, rows: &[serde_json::Value], total: &serde_json::Value) {
     println!("\nevald cost — by {}", dimension.label());
     println!(
         "{:<28} {:>10} {:>16} {:>13}",
@@ -892,7 +1446,7 @@ fn print_report(dimension: Dimension, rows: &[serde_json::Value], total: &serde_
             Some(c) => format!("${c:.4}"),
             // A named model with no cost is one nothing could price: say so instead of `-`
             // (which reads as "not measured") or `$0` (which would be a lie).
-            None if dimension == Dimension::Model && key != "(untagged)" => {
+            None if *dimension == Dimension::Model && key != "(untagged)" => {
                 "(no price)".to_string()
             }
             None => "-".to_string(),
@@ -1079,14 +1633,14 @@ mod tests {
             ])
             .await
             .unwrap();
-        let stored_before = cost_rows(&store, Dimension::Model, 100).await.unwrap();
+        let stored_before = cost_rows(&store, &Dimension::Model, 100).await.unwrap();
 
         // The corrected table: $10 in / $20 out per 1M. Each derived span is now 10 + 20 = $30.
         let table = crate::price::PriceTable::from_json(
             r#"{"gpt-4o": {"input_cost_per_token": 1e-5, "output_cost_per_token": 2e-5}}"#,
         )
         .unwrap();
-        let (rows, total) = reprice(&store, Dimension::Model, 100, &table)
+        let (rows, total) = reprice(&store, &Dimension::Model, 100, &table)
             .await
             .unwrap();
         let gpt = rows.iter().find(|r| r["attribution"] == "gpt-4o").unwrap();
@@ -1097,7 +1651,7 @@ mod tests {
             "{gpt}"
         );
         // The stored report (no re-pricing) is exactly what it was: nothing was rewritten.
-        let stored_after = cost_rows(&store, Dimension::Model, 100).await.unwrap();
+        let stored_after = cost_rows(&store, &Dimension::Model, 100).await.unwrap();
         assert_eq!(stored_before, stored_after);
         let stored_gpt = stored_after
             .iter()
@@ -1112,6 +1666,203 @@ mod tests {
         assert_eq!(json_i64(&total["missing_cost"]), 1);
         assert_eq!(json_i64(&total["spans"]), 4);
         assert_eq!(json_i64(&total["groups"]), 2);
+    }
+
+    #[tokio::test]
+    async fn repricing_prices_each_span_at_the_service_tier_it_ran_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            dir.path(),
+            StoreConfig {
+                compact_interval: None,
+                ..StoreConfig::default()
+            },
+        )
+        .unwrap();
+        // Three derived spans of 1M in + 1M out, priced at ingest as standard ($3 each), one of
+        // them on flex and one on priority by what the response said.
+        let on = |id: &str, key: &str, tier: &str| {
+            let mut s = derived_span(id, "m-svc", 1_000_000, 1_000_000, 3.0);
+            s.raw_attributes.insert(key.into(), tier.into());
+            s
+        };
+        let mut asked = on("03", "openai.request.service_tier", "priority");
+        asked
+            .raw_attributes
+            .insert("openai.response.service_tier".into(), "default".into());
+        store
+            .append(vec![
+                derived_span("01", "m-svc", 1_000_000, 1_000_000, 3.0),
+                on("02", "openai.response.service_tier", "flex"),
+                asked,
+                on("04", "gen_ai.openai.request.service_tier", "priority"),
+                on("05", "openai.response.service_tier", "Batch"),
+            ])
+            .await
+            .unwrap();
+        // Standard $1 + $2 per 1M; flex and batch half that; priority triple (so no mix of
+        // tiers comes to the all-standard total).
+        let table = crate::price::PriceTable::from_json(
+            r#"{"m-svc": {"input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6,
+                          "input_cost_per_token_flex": 5e-7, "output_cost_per_token_flex": 1e-6,
+                          "input_cost_per_token_batches": 5e-7, "output_cost_per_token_batches": 1e-6,
+                          "input_cost_per_token_priority": 3e-6, "output_cost_per_token_priority": 6e-6}}"#,
+        )
+        .unwrap();
+        let (_, total) = reprice(&store, &Dimension::Model, 100, &table)
+            .await
+            .unwrap();
+        // standard 3 + flex 1.5 + (asked priority, given default) 3 + priority 9 + batch 1.5;
+        // all standard would be 15.
+        assert!(
+            (total["cost_usd"].as_f64().unwrap() - 18.0).abs() < 1e-9,
+            "{total}"
+        );
+        // The same spans priced at ingest under this table come to the same: one rule.
+        let ingest: f64 = store
+            .query(None, 100)
+            .unwrap()
+            .into_iter()
+            .map(|mut s| {
+                s.cost_usd = None;
+                crate::price::derive(&table, &s).unwrap().cost
+            })
+            .sum();
+        assert!((ingest - 18.0).abs() < 1e-9, "{ingest}");
+    }
+
+    #[tokio::test]
+    async fn repricing_falls_back_to_the_model_a_span_asked_for_as_ingest_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            dir.path(),
+            StoreConfig {
+                compact_interval: None,
+                ..StoreConfig::default()
+            },
+        )
+        .unwrap();
+        // Answered as a server path the table does not know; asked for `m-plain`.
+        let mut s = derived_span("01", "local-weights-a7", 1_000_000, 0, 9.0);
+        s.raw_attributes
+            .insert("gen_ai.request.model".into(), "m-plain".into());
+        store.append(vec![s.clone()]).await.unwrap();
+        let table = crate::price::PriceTable::from_json(
+            r#"{"m-plain": {"input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6}}"#,
+        )
+        .unwrap();
+        let (_, total) = reprice(&store, &Dimension::Model, 100, &table)
+            .await
+            .unwrap();
+        assert!(
+            (total["cost_usd"].as_f64().unwrap() - 1.0).abs() < 1e-9,
+            "{total}"
+        );
+        s.cost_usd = None;
+        assert!((crate::price::derive(&table, &s).unwrap().cost - 1.0).abs() < 1e-9);
+
+        // When the first requested model is unknown too, the next one is tried: as at ingest.
+        let mut t = derived_span("02", "local-weights-a7", 1_000_000, 0, 9.0);
+        t.raw_attributes
+            .insert("gen_ai.request.model".into(), "an-alias-of-nothing".into());
+        t.raw_attributes
+            .insert("llm.model_name".into(), "m-plain".into());
+        store.append(vec![t.clone()]).await.unwrap();
+        let (_, total) = reprice(&store, &Dimension::Model, 100, &table)
+            .await
+            .unwrap();
+        assert!(
+            (total["cost_usd"].as_f64().unwrap() - 2.0).abs() < 1e-9,
+            "{total}"
+        );
+        t.cost_usd = None;
+        assert!((crate::price::derive(&table, &t).unwrap().cost - 1.0).abs() < 1e-9);
+    }
+
+    /// The roll-ups by session and by user, and `evald sessions`, each equal the sum over the
+    /// distinct calls: a span sent again after it went cold, or twice into the hot tier, is
+    /// one call, and a span with no cost adds nothing (and is counted as missing, not as $0).
+    #[tokio::test]
+    async fn session_and_user_roll_ups_equal_the_per_call_sums() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            dir.path(),
+            StoreConfig {
+                compact_interval: None,
+                ..StoreConfig::default()
+            },
+        )
+        .unwrap();
+        let call = |id: &str, ts: u64, session: &str, user: &str, cost: Option<f64>| {
+            let mut s = span_with("t", id, ts, Some("gpt-4o"), 10, cost);
+            s.session_id = Some(session.into());
+            s.user_id = Some(user.into());
+            s
+        };
+        let calls = [
+            call("01", 1, "A", "u1", Some(0.10)),
+            call("02", 2, "A", "u1", Some(0.20)),
+            call("03", 3, "A", "u2", None),
+            call("04", 4, "B", "u2", Some(0.05)),
+            call("05", 5, "B", "u1", Some(0.07)),
+        ];
+        // Three calls go cold; then the rest, one of the cold ones sent again, and one twice.
+        store.append(calls[..3].to_vec()).await.unwrap();
+        store.seal_now().await.unwrap();
+        store.compact_now().await.unwrap();
+        store
+            .append(vec![
+                calls[3].clone(),
+                calls[4].clone(),
+                calls[1].clone(),
+                calls[3].clone(),
+            ])
+            .await
+            .unwrap();
+
+        // The per-call sums, from the calls themselves.
+        let per_call = |key: fn(&crate::NormalizedSpan) -> Option<&str>, value: &str| -> f64 {
+            calls
+                .iter()
+                .filter(|c| key(c) == Some(value))
+                .filter_map(|c| c.cost_usd)
+                .sum()
+        };
+        fn session(c: &crate::NormalizedSpan) -> Option<&str> {
+            c.session_id.as_deref()
+        }
+        fn user(c: &crate::NormalizedSpan) -> Option<&str> {
+            c.user_id.as_deref()
+        }
+        let row_cost = |rows: &[serde_json::Value], key: &str| {
+            rows.iter()
+                .find(|r| r["attribution"] == key)
+                .and_then(|r| r["cost_usd"].as_f64())
+                .unwrap()
+        };
+        let close =
+            |a: f64, b: f64, what: &str| assert!((a - b).abs() < 1e-12, "{what}: {a} vs {b}");
+
+        let by_session = cost_rows(&store, &Dimension::Session, 100).await.unwrap();
+        let by_user = cost_rows(&store, &Dimension::User, 100).await.unwrap();
+        let rollups = crate::sessions::rollups(&store.query(None, 1000).unwrap(), false);
+        for s in ["A", "B"] {
+            let want = per_call(session, s);
+            close(row_cost(&by_session, s), want, "evald cost --by session");
+            let r = rollups.iter().find(|r| r.session_id == s).unwrap();
+            close(r.cost_usd.unwrap(), want, "evald sessions");
+        }
+        for u in ["u1", "u2"] {
+            close(
+                row_cost(&by_user, u),
+                per_call(user, u),
+                "evald cost --by user",
+            );
+        }
+        // The span with no cost is counted missing, in its session and its user.
+        let a = by_session.iter().find(|r| r["attribution"] == "A").unwrap();
+        assert_eq!(json_i64(&a["missing_cost"]), 1);
+        assert_eq!(json_i64(&a["spans"]), 3);
     }
 
     #[tokio::test]
@@ -1137,7 +1888,9 @@ mod tests {
                       "cache_read_input_token_cost": 1e-7}}"#,
         )
         .unwrap();
-        let (rows, _) = reprice(&store, Dimension::Model, 10, &table).await.unwrap();
+        let (rows, _) = reprice(&store, &Dimension::Model, 10, &table)
+            .await
+            .unwrap();
         // 600*1e-6 + 400*1e-7 + 200*4e-6 = 0.00144 (the inclusive reading would give 0.00136).
         assert!(
             (rows[0]["cost_usd"].as_f64().unwrap() - 0.00144).abs() < 1e-12,
@@ -1166,7 +1919,7 @@ mod tests {
             .await
             .unwrap();
 
-        let rows = cost_rows(&store, Dimension::Model, 100).await.unwrap();
+        let rows = cost_rows(&store, &Dimension::Model, 100).await.unwrap();
         // gpt-4o: 2 spans, 150 tokens, $0.15; (untagged): 1 span, 30 tokens, no cost.
         let gpt = rows
             .iter()
@@ -1208,10 +1961,10 @@ mod tests {
 
         // The breakdown honors --limit (only the top bucket), but the grand total must NOT —
         // it covers every span/group so the footer isn't a misleading subtotal.
-        let shown = cost_rows(&store, Dimension::Model, 1).await.unwrap();
+        let shown = cost_rows(&store, &Dimension::Model, 1).await.unwrap();
         assert_eq!(shown.len(), 1, "limit applies to the displayed breakdown");
 
-        let total = grand_total(&store, Dimension::Model).await.unwrap();
+        let total = grand_total(&store, &Dimension::Model).await.unwrap();
         assert_eq!(
             json_i64(&total["spans"]),
             4,
@@ -1227,7 +1980,7 @@ mod tests {
         assert!((total["cost_usd"].as_f64().unwrap() - 0.12).abs() < 1e-9); // 0.10 + 0.02 only
 
         // The gpt-4o bucket is itself partial: 1 of its 2 spans has no cost.
-        let full = cost_rows(&store, Dimension::Model, 100).await.unwrap();
+        let full = cost_rows(&store, &Dimension::Model, 100).await.unwrap();
         let gpt = full.iter().find(|r| r["attribution"] == "gpt-4o").unwrap();
         assert_eq!(json_i64(&gpt["spans"]), 2);
         assert_eq!(json_i64(&gpt["missing_cost"]), 1);
@@ -1254,7 +2007,7 @@ mod tests {
             .unwrap();
 
         // The literal '(untagged)' model and the NULL model are DISTINCT groups — not merged.
-        let total = grand_total(&store, Dimension::Model).await.unwrap();
+        let total = grand_total(&store, &Dimension::Model).await.unwrap();
         assert_eq!(
             json_i64(&total["groups"]),
             3,
@@ -1263,7 +2016,7 @@ mod tests {
 
         // GROUP BY the raw column keeps them separate (two rows display '(untagged)' but their
         // span/token counts are not collapsed into one).
-        let rows = cost_rows(&store, Dimension::Model, 100).await.unwrap();
+        let rows = cost_rows(&store, &Dimension::Model, 100).await.unwrap();
         assert_eq!(rows.len(), 3, "three distinct groups, not two");
         let untagged_spans: i64 = rows
             .iter()
@@ -1417,7 +2170,7 @@ mod tests {
             r#"{"hosted-x": {"input_cost_per_token": 0.000002, "output_cost_per_token": 0.000008}}"#,
         )
         .unwrap();
-        let rows = reprice_as(&store, Dimension::Model, 10, &table, "hosted-x", &[])
+        let rows = reprice_as(&store, &Dimension::Model, 10, &table, "hosted-x", &[])
             .await
             .unwrap();
         let get = |k: &str| rows.iter().find(|r| r.attribution == k).unwrap().clone();
@@ -1437,7 +2190,7 @@ mod tests {
         // Only the self-hosted model's calls.
         let only = reprice_as(
             &store,
-            Dimension::Model,
+            &Dimension::Model,
             10,
             &table,
             "hosted-x",
@@ -1447,7 +2200,7 @@ mod tests {
         .unwrap();
         assert_eq!(only.len(), 2, "one model and the total");
         assert!(
-            reprice_as(&store, Dimension::Model, 10, &table, "unpriced", &[])
+            reprice_as(&store, &Dimension::Model, 10, &table, "unpriced", &[])
                 .await
                 .unwrap_err()
                 .to_string()

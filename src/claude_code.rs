@@ -520,6 +520,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn every_span_keeps_the_claude_code_version_it_came_from() {
+        // The resource's `service.version`, so `evald cost --by version` splits spend by release.
+        let b = normalize_logs(&logs(EVENTS_ONLY), LogsPolicy::Genai);
+        assert!(!b.spans.is_empty());
+        for span in &b.spans {
+            assert_eq!(
+                span.raw_attributes.get("service.version"),
+                Some(&serde_json::json!("2.1.306")),
+                "{}",
+                span.name
+            );
+            assert!(
+                !span.raw_attributes.contains_key("os.version"),
+                "only the kept resource attributes"
+            );
+        }
+        let traced = crate::normalize::normalize_request(&traces(TRACED_SPANS));
+        assert!(traced.iter().all(
+            |s| s.raw_attributes.get("service.version") == Some(&serde_json::json!("2.1.306"))
+        ));
+    }
+
+    #[test]
     fn events_become_llm_tool_and_prompt_spans_with_tokens_and_claude_codes_own_cost() {
         let b = normalize_logs(&logs(EVENTS_ONLY), LogsPolicy::Genai);
         let llm = by_name(&b.spans, LLM_SPAN);

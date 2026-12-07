@@ -216,6 +216,11 @@ pub fn render(store: &Store) -> String {
         online.render_metrics(&mut out);
     }
 
+    // The LLM-serving metrics store: what it took and refused, and what it wrote.
+    if let Some(metrics) = store.metrics_store() {
+        metrics.render(&mut out);
+    }
+
     out
 }
 

@@ -53,10 +53,24 @@ jobs:
         run: cargo clippy --all-targets --features judge -- -D warnings
       # The judge HTTP client and its tests against a loopback server exist only in that build.
       - name: Test (judge feature)
-        run: cargo test --features judge --lib --test judge_endpoints --test egress --test replay
+        run: cargo test --features judge --lib --test judge_endpoints --test categorical --test egress --test replay
+      # Monitor webhooks are behind the `webhook` feature, through the same egress door. Its
+      # tests run the real server against a loopback receiver, kill -9 it mid-breach, and check
+      # the signature, the retry and the door.
+      - name: Clippy (webhook feature)
+        run: cargo clippy --all-targets --features webhook -- -D warnings
+      - name: Test (webhook feature)
+        run: cargo test --features webhook --lib --test monitors
+      # Export to a bucket is behind the `objstore` feature, through the same door. Its tests run
+      # the binary and `serve --export-to` against a loopback store that checks each request's
+      # Signature V4 itself, its preconditions, and the egress ledger.
+      - name: Clippy (objstore feature)
+        run: cargo clippy --all-targets --features objstore -- -D warnings
+      - name: Test (objstore feature)
+        run: cargo test --features objstore --lib --test export_objstore --test export
       # "No outbound call in the default build", checked from the resolved dependency graph and
-      # the source rather than stated. The selftest proves the check can fail: the opt-in judge
-      # build carries reqwest + rustls and must be flagged.
+      # the source rather than stated. The selftest proves the check can fail: the opt-in judge,
+      # webhook and objstore builds carry reqwest + rustls and must be flagged.
       - name: No network client in the default build
         run: |
           scripts/check-no-network.sh

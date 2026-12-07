@@ -169,6 +169,10 @@ button { font-family: inherit; }
 .btn.primary:hover { background: var(--eg-brand-hover); }
 .btn.sm { padding: 6px 11px; font-size: 12px; }
 .btn:disabled { opacity: .45; cursor: not-allowed; }
+/* A button that reads as text: a row's name that also opens it from the keyboard. */
+.link-btn { background: none; border: 0; padding: 0; margin: 0; font: inherit; color: inherit; text-align: left; cursor: pointer; min-width: 0; }
+.link-btn:hover { color: var(--eg-brand); }
+.link-btn:focus-visible { outline: 2px solid var(--eg-brand); outline-offset: 2px; border-radius: 3px; }
 .input, .select, .textarea { width: 100%; background: var(--eg-bg); color: var(--eg-fg); border: 1px solid var(--eg-border); border-radius: 8px; padding: 9px 11px; font-family: var(--font-sans); font-size: 13px; outline: none; }
 .input.mono, .textarea.mono { font-family: var(--font-mono); }
 .input:focus, .select:focus, .textarea:focus { border-color: var(--eg-brand); }

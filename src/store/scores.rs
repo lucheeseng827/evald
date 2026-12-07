@@ -150,6 +150,7 @@ mod tests {
 
     fn score(id: &str, target: ScoreTarget, ts: u64) -> Score {
         Score {
+            reviewer: None,
             id: id.to_string(),
             target,
             name: "exact_match".to_string(),

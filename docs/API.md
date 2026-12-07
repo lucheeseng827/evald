@@ -24,12 +24,31 @@ curl -s http://HOST:4318/v1/spans -H "Authorization: Bearer $EVALD_TOKEN"
 # OTLP SDKs: OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer $EVALD_TOKEN"
 ```
 
+**Writes from a page on another site are refused.** Every write (any method but `GET`, `HEAD`
+or `OPTIONS`) that a browser sends from a page on another site gets `403`. Without this, a page
+you visit could make your browser post spans, scores, labels or SQL to a local evald: a
+`text/plain` POST needs no CORS preflight. evald answers no CORS, so no client that works
+across origins today is turned away.
+- A client that sends no `Origin` (an OTLP SDK, curl, a script, an agent) is not affected.
+- With the bearer gate armed, a request with a valid token is accepted from anywhere.
+- Without the gate, a browser write is accepted from a loopback origin, or from the console
+  evald serves (`Origin` is the `Host`) when that host is `localhost` or an IP address. A
+  matching DNS name is not enough without the gate: under DNS rebinding an attacker's name
+  resolves to this server, and the browser sends it as both. Open the console at an address,
+  or arm the gate.
+- The console sends no token itself. Behind the gate it is reached through a proxy that adds
+  one, so that proxy decides who may write: it must authenticate the browser (a login in front
+  of evald, or client certificates) and refuse requests from other sites itself. evald trusts
+  what carries the token.
+- `/mcp` is stricter still: only a loopback `Origin` ([§ POST /mcp](#post-mcp)).
+
 Errors are plain text (`evald: <message>\n`) unless noted. Cross-cutting
 responses:
 
 | Status | When | Body / headers |
 |---|---|---|
 | `401 Unauthorized` | auth gate armed and the request had no / a wrong `Authorization: Bearer <token>` | `WWW-Authenticate: Bearer`, `evald: unauthorized — set Authorization: Bearer <token>` |
+| `403 Forbidden` | a write from a browser page on another site (above) | `evald: a write from a page on another site is refused` |
 | `429 Too Many Requests` | ingest channel full (overload shed — never a silent drop) | `Retry-After: 1`, `evald: overloaded, retry shortly` |
 | `413 Payload Too Large` | request body over 16 MiB **decompressed** (the cap is applied after gzip inflation) | axum default body |
 | `503 Service Unavailable` | the data-dir filesystem is below `--disk-min-free` | `Retry-After: 30`, `evald: out of disk headroom, retry later`. Distinct from the `429` above: a backlog drains on its own, so the client should slow down; a full disk is neither the client's fault nor within its power to fix, and clears only when space is freed or retention runs. |
@@ -132,10 +151,84 @@ arrive is dropped at ingest (`evald_duplicate_calls_dropped_total`), so cost, to
 usage series count the call once. What this does and does not cover is in
 [INSTRUMENTATION.md § Claude Code](./INSTRUMENTATION.md#claude-code).
 
+## POST /v1/metrics
+
+OTLP/HTTP metrics export, for the LLM-serving metrics store: what a vLLM, TGI or llama.cpp
+server and the DCGM GPU exporter publish, and the OTel GenAI SDK metrics. The formats and gzip
+handling are those of [`POST /v1/traces`](#post-v1traces); the OTLP/gRPC `MetricsService` on
+the gRPC listener takes the same requests. The usual sender is an OpenTelemetry Collector whose
+`prometheus` receiver scrapes the servers' `/metrics` and whose `otlphttp` exporter posts here.
+
+evald is not a general metrics store. It keeps what explains LLM serving, and keeps it small:
+
+- **Only allowlisted names.** `vllm:*`, `tgi_*`, `llamacpp:*`, `DCGM_FI_*` and `gen_ai.*`,
+  plus `--metrics-allow` ([CONFIG.md](./CONFIG.md#evald-serve)). Any other metric is
+  acknowledged, counted and dropped, so a Collector that forwards a whole scrape costs nothing.
+- **One row per stream per minute.** A stream is a metric name and its labels, from one source
+  (an OTLP resource: a scraped server, an SDK process) and one instrumentation scope. A gauge
+  keeps the minute's last value, minimum and maximum. A counter keeps its increase over the
+  minute, worked out from the cumulative totals it is sent as; a restart (a moved start time, or
+  a total that fell) counts from zero, never as a negative, except that a point whose start time
+  is its own time (OTLP's reset with an unknown start) only sets a new baseline. A histogram
+  keeps the minute's increase in count, sum and each bucket. A summary keeps count and sum.
+- **A resend changes nothing.** A cumulative point no newer than the stream's last is ignored,
+  and a delta point already folded (the same stream, start and end time: an exporter's retry)
+  is not added again. Both are acknowledged.
+- **A minute closes 15 s after it ends**, into one Parquet block under `metrics/`
+  ([FORMAT.md § Metrics blocks](./FORMAT.md#metrics-blocks)). A clean stop closes the open
+  minutes on the way out. The closed minutes are the SQL `metrics` table, joinable with `spans`
+  ([§ Spans beside the server's state](#spans-beside-the-servers-state)).
+- **Merged, and kept for a window.** A past hour's minute blocks merge into one block, and a
+  past day's into one, so a query opens about a block per day. Blocks older than
+  `--metrics-retention` (default 30 days) are removed. Merging never changes or drops a row;
+  retention removes whole blocks past the window.
+- **Bounded.** One source opens at most `--metrics-max-streams` streams (default 1000) in a UTC
+  day, and at most `--metrics-max-sources` sources (default 256) send in one.
+
+A point is acknowledged at the buffer, not at a write-ahead log: a crash loses the minutes still
+open, about 75 seconds of samples, and never counts an increase twice. A cumulative counter's first point
+after the restart carries the increase of those minutes, into its own minute.
+
+| Status | Meaning |
+|---|---|
+| `200` | the request was processed. Points the exporter should hear about are counted in `partial_success`: `rejectedDataPoints`, and an `errorMessage` like `evald metrics store refused 3 data point(s): 2 late, 1 stream_cap`. A point dropped by policy (not on the allowlist, or a staleness marker with no value) is acknowledged without being counted there. |
+| `400` | body did not decode as OTLP protobuf / OTLP-JSON. |
+| `404` | the metrics store is off, with a `google.rpc.Status` of code `12` (`UNIMPLEMENTED`) that says why: the data-dir is still on-disk format 1 (run [`evald migrate`](./CONFIG.md#evald-migrate)), or `--metrics-max-streams 0`. |
+| `413` / `503` | see the cross-cutting table. The disk floor refuses metrics as it refuses spans. |
+
+What is refused, by reason:
+
+| Reason | A point is refused when |
+|---|---|
+| `late` | its minute has closed, or it is more than 10 minutes old. A cumulative counter's next point still carries its increase, unless the counter resets before it; a delta point's increase is lost. |
+| `future` | it is more than 2 minutes ahead of evald's clock. |
+| `stream_cap` / `source_cap` | it opens a stream or source past the day's cap. |
+| `unsupported` | it is an exponential histogram, a sum or histogram with no aggregation temporality, or a histogram that leaves out its (optional) sum. (A cumulative sum that is not monotonic, an up-down counter, is kept as a gauge.) |
+| `malformed` | it has no timestamp, or a histogram has a bucket count that does not match its bounds, or a bound that is not a finite number. (A histogram with no buckets and no bounds at all is valid: its count and sum are kept.) |
+
+A staleness marker is acknowledged as `no_value` whatever its kind, and so is a point whose value
+or sum is NaN or infinite.
+
+Every point is counted in `evald_metric_points_total{outcome}` on [`/metrics`](#get-metrics),
+and the outcomes add up to the points received.
+
+```bash
+curl -s -X POST http://localhost:4318/v1/metrics -H 'Content-Type: application/json' -d '{
+  "resourceMetrics": [{
+    "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "vllm"}}]},
+    "scopeMetrics": [{"metrics": [{
+      "name": "vllm:num_requests_running",
+      "gauge": {"dataPoints": [{"timeUnixNano": "'"$(date +%s%N)"'", "asDouble": 4}]}
+    }]}]
+  }]
+}'
+# -> {}
+```
+
 ## OTLP conformance
 
-Both export paths (`/v1/traces`, `/v1/logs`) behave as the OTLP/HTTP specification requires,
-and `tests/otlp_conformance.rs` holds each rule:
+All three export paths (`/v1/traces`, `/v1/logs`, `/v1/metrics`) behave as the OTLP/HTTP
+specification requires, and `tests/otlp_conformance.rs` holds each rule:
 
 - **The reply is in the request's own format.** A protobuf request is answered in
   `application/x-protobuf`, a JSON one (with or without `; charset=utf-8`) in `application/json`.
@@ -148,9 +241,13 @@ and `tests/otlp_conformance.rs` holds each rule:
 - **A refusal to store is retryable, and says when.** A full ingest queue answers `429` with
   `Retry-After: 1`. A disk below its floor answers `503` with `Retry-After: 30`. The exporter
   keeps the batch and retries instead of dropping it.
-- **`/v1/metrics` is refused as OTLP, too.** evald does not take metrics, but an exporter
-  configured for every signal posts there. It gets a `404` `Status` (`UNIMPLEMENTED`), not a
-  false success.
+- **A metrics store that is off refuses as OTLP, too.** An exporter configured for every signal
+  posts to `/v1/metrics` whether or not evald takes metrics. On a format-1 data-dir, or with
+  `--metrics-max-streams 0`, it gets a `404` `Status` (`UNIMPLEMENTED`) saying why, not a false
+  success.
+- **A partly refused request is a `200` with `partial_success`**, as the specification has it:
+  the refused points' count and the reasons, so the exporter logs them and does not retry what
+  would be refused again.
 
 ## GET /v1/spans
 
@@ -264,7 +361,7 @@ build time. `/v1/meta` isn't a gate; it only drives the console's edition badge.
 
 ```bash
 curl -s http://localhost:4318/v1/meta
-# -> {"edition":"oss","fleet":false,"judge":false,"version":"0.5.1","price_table":"fd6c0020@2026-11-14","semconv":"1.38.0"}
+# -> {"edition":"oss","fleet":false,"judge":false,"version":"0.6.0","price_table":"9ab2a1fc@2026-12-06","semconv":"1.38.0"}
 ```
 
 | Field | Meaning |
@@ -286,7 +383,8 @@ type inferred) or explicit `num_value` / `str_value`.
 Optional fields: `id` (upsert key; else a fresh UUID), `data_type`
 (`numeric` | `categorical` | `boolean` | `text`), `source`
 (`eval` | `human` | `api`; default `api`), `comment`, `config_id`,
-`ts_unix_nano`.
+`reviewer` (who gave a human label; [`eval calibrate`](./CONFIG.md#evald-eval-calibrate) keeps
+one label per reviewer and measures their agreement), `ts_unix_nano`.
 
 ```bash
 curl -s http://localhost:4318/v1/scores \
@@ -324,7 +422,8 @@ One score by id — `200` with the score object, or `404`
 unchanged. Envelope: `{"data":[{"span_id","name","annotator_kind","result":
 {"label","score","explanation"},"identifier"}]}`. Each annotation is mapped onto
 a span-targeted Score (`annotator_kind: "HUMAN"` → source `human`; `LLM`/`CODE` →
-`eval`; extra fields like `metadata` are accepted and ignored). A non-empty
+`eval`; `metadata.reviewer` becomes the score's `reviewer`, and other metadata is ignored).
+A non-empty
 `identifier` derives a stable id (`<span_id>:<name>:<identifier>`) so re-posting
 **upserts** — Phoenix semantics.
 
@@ -340,6 +439,191 @@ curl -s http://localhost:4318/v1/span_annotations \
 | `200` | `{"data":[{"id":…}]}`, in input order. |
 | `422` | malformed body — mirrors Phoenix/FastAPI's validation contract: `{"detail":[{"loc","msg","type"}]}` (not evald's plain-text 400), so Phoenix clients' error handling works unchanged. |
 | `500` | `evald: could not store annotations`. |
+
+## Review
+
+The queue [`evald review`](./CONFIG.md#evald-review) labels, over HTTP. The console's Review
+view uses these two routes, and they call the same code as the command.
+
+A write from a browser page on another site is refused with `403`, as on every route
+(see [writes from a page on another site](#evald-http-api-reference), at the top of this page).
+
+### POST /v1/review/queue
+
+Build a queue as one reviewer sees it. The body:
+
+| Field | Required | Meaning |
+|---|---|---|
+| `rubric` | yes | Score names to label: `["correct=pass", "helpful=1..5"]`. One entry may hold several, comma-separated. |
+| `reviewer` | yes | Who is labelling. |
+| `sql` | no | The targets: a read-only query whose rows name a `span_id`, `trace_id` or `session_id`. Default: every trace. |
+| `sample` | no | Keep N targets (1-1000), the same N for every reviewer, in the same order. |
+| `all` | no | Include the items this reviewer has already labelled. |
+
+```bash
+curl -s http://localhost:4318/v1/review/queue \
+  -d '{"rubric":["correct=pass"],"reviewer":"alice","sample":20}'
+# -> 200  {"reviewer":"alice","rubric":[{"name":"correct","scale":{"kind":"pass"},"spec":"correct=pass"}],
+#          "population":340,"queued":20,"done":0,
+#          "items":[{"target_type":"trace","target_id":"…","name":"chat","model":"gpt-4o-mini",
+#                    "input":"…","output":"…","spans":4,"errors":0,"found":true,"labels":{}}, …]}
+```
+
+- An item's `labels` are the reviewer's labels so far, as typed (`4` on `1..5`).
+- `input` and `output` are cut at 8,000 characters.
+- `400`: a rubric, reviewer, sample or query that is not valid, or a query whose rows name no
+  target. The message says which.
+
+### POST /v1/review/labels
+
+One reviewer's labels on one target:
+
+```bash
+curl -s http://localhost:4318/v1/review/labels \
+  -d '{"target_type":"trace","target_id":"…","reviewer":"alice",
+       "rubric":["correct=pass","helpful=1..5"],"values":{"correct":0,"helpful":2},
+       "comment":"wrong unit"}'
+# -> 201  {"ids":["review:trace:…:correct:alice","review:trace:…:helpful:alice"]}
+```
+
+- `values` holds 1 or 0 for a pass/fail score, and a whole number in the range for a range.
+- Each label is a human score carrying `reviewer`, stored under
+  `review:<target>:<name>:<reviewer>`, so posting again replaces it.
+- A range label's `num_value` is the fraction of the way up the range (2 on `1..5` is 0.25),
+  so it compares with a judge's 0-1 score. `str_value` keeps what was given.
+
+| Status | Meaning |
+|---|---|
+| `201` | stored; `{"ids":[…]}`. |
+| `400` | a value off its scale, a name not in the rubric, no value, or a run as the target. |
+| `403` | from a page on another site (above). |
+| `500` | `evald: storing the labels failed`. |
+
+## Datasets
+
+The datasets a server keeps under `<data_dir>/datasets/`, the directory MCP `add_to_dataset`
+writes to. The console's Sessions view lists them and adds the sessions you pick. A write is the
+same as [`evald dataset from-sql --append`](./CONFIG.md#evald-dataset-from-sql) and MCP
+`add_to_dataset`: the lines already there are kept byte for byte, the manifest beside the file is
+refreshed, and the request is recorded in it as a source of kind `ui`.
+
+A write from a browser page on another site is refused with `403`, as on every route
+(see [writes from a page on another site](#evald-http-api-reference), at the top of this page).
+
+### GET /v1/datasets
+
+```bash
+curl -s http://localhost:4318/v1/datasets
+# -> 200  [{"name":"loops","items":3,"hash":"sha256:…"},{"name":"golden"}]
+```
+
+`items` and `hash` come from each dataset's manifest. A dataset written by hand without one is
+listed by name only. Each `name` leads back to its own file when it is posted to, so
+`golden.jsonl.jsonl` is listed under that whole name rather than as `golden.jsonl`.
+
+### POST /v1/datasets/{name}/items
+
+Add items to `<data_dir>/datasets/<name>.jsonl`, made if it is not there. The body is
+`{"items": [...]}`, dataset items as [`eval run`](./CONFIG.md#evald-eval-run) reads them, at
+most 10,000. A session item names the session, and `eval run` scores it as it ran:
+
+```bash
+curl -s http://localhost:4318/v1/datasets/loops/items \
+  -d '{"items":[{"session_id":"sess-42"},{"session_id":"sess-43"}]}'
+# -> 201  {"dataset":"loops","path":"datasets/loops.jsonl","added":2,"duplicates":0,"total":2,
+#          "hash":"sha256:…"}
+```
+
+- An item already in the dataset is left out and counted in `duplicates`: for a session, the same
+  session; otherwise the same input and expected output. `"dedupe": false` keeps it.
+- `name` is letters, digits, `.`, `_` and `-`, not starting with `.`, so the file stays in that
+  directory. One trailing `.jsonl` is dropped, once: `golden` and `golden.jsonl` are the same
+  dataset, and `golden.jsonl.jsonl` is another. The reply's `dataset` and `path` name the file
+  written.
+- Writes to datasets are made one at a time, here and through MCP `add_to_dataset`. A request
+  whose client goes away still finishes its write before the next one starts.
+
+| Status | Meaning |
+|---|---|
+| `201` | added; what the write did. |
+| `400` | a name that is not one, no items, more than 10,000, or an item that is not a dataset item (no output, and no span, trace or session to read one from). |
+| `403` | from a page on another site (above). |
+| `500` | `evald: adding to the dataset failed` (the server log says why). |
+
+## Saved queries
+
+The queries [`evald queries`](./CONFIG.md#evald-queries) keeps under `<data_dir>/queries/`, one
+read-only statement per `<name>.sql`. The console's SQL view lists, saves and deletes them here;
+`evald query --saved NAME` runs one. Writes are refused from a page on another site, as on every
+route.
+
+```bash
+curl -s -X PUT http://localhost:4318/v1/queries/by-model \
+  -d '{"sql":"SELECT model, COUNT(*) AS n FROM spans GROUP BY model"}'
+# -> 201  {"name":"by-model"}          (200 when it replaced a query of that name)
+curl -s http://localhost:4318/v1/queries
+# -> 200  [{"name":"by-model","sql":"SELECT model, …\n","modified_unix_ms":1794955200000}]
+curl -s -X DELETE http://localhost:4318/v1/queries/by-model
+# -> 204                               (404 when there is no such query)
+```
+
+- `PUT` takes `{"sql": "…"}`: one read-only statement of at most 64 KiB, checked as `POST
+  /v1/sql` checks a query. Anything else is `400`, with the reason.
+- A name is letters, digits, `.`, `_` and `-`, not starting with `.`. One trailing `.sql` is
+  dropped, once: `report` and `report.sql` are the same query, and `report.sql.sql` is another.
+  The `PUT` reply and the list name each query so that it leads back to its own file.
+- 64 KiB is the file's size, its final newline included, so a query read back saves again.
+
+## Eval runs
+
+The runs [`evald eval run`](./CONFIG.md#evald-eval-run) wrote to this data directory, and one
+against another as [`evald eval compare`](./CONFIG.md#evald-eval-compare-run_a-run_b) reports
+it, item by item. The console's Evals view reads both. Both are reads.
+
+### GET /v1/eval/runs
+
+```bash
+curl -s http://localhost:4318/v1/eval/runs
+# -> 200  [{"run_id":"36a4…","name":"support","ts_unix_nano":1794971838775684980,"items":4,
+#           "dataset":"./d.jsonl","dataset_hash":"sha256:…","means":{"exact_match":0.75}}, …]
+```
+
+Newest first, from each run's manifest, with each evaluator's mean. `?limit=` takes 1 to 500
+(50 by default). A run that stopped before it was scored has empty `means`.
+
+### GET /v1/eval/compare
+
+```bash
+curl -s 'http://localhost:4318/v1/eval/compare?a=ac64…&b=36a4…'
+# -> 200  {"kind":"eval_compare","passed":true,"run_a":"ac64…","run_b":"36a4…",
+#          "evaluators":[{"name":"exact_match","a":1.0,"b":0.75,"delta":-0.25,"p_value":0.39,…}],
+#          "items":{"exact_match":{"pairs":[{"key":"0000000000000002","a":1.0,"b":0.0,
+#            "delta":-1.0,"target":{"type":"span","id":"0000000000000002"}},…],
+#            "only_a":0,"only_b":0}}}
+```
+
+- The document is the one `eval compare --json` writes, with `items` added. Under `items`, each
+  evaluator's items both runs scored, worst change first. `target` is the span, trace or
+  session the item is, as each run recorded it when it scored the item. An item keyed by its
+  own `id` keeps its span, trace or session; an item with only an `id` has none. A run
+  recorded by an earlier build kept no such record: its items' targets come from its per-item
+  scores, each of which names its item by dataset index, when the run scored every item. A run
+  that skipped an item cannot say which score was which item, and its items have no `target`.
+  An evaluator whose items cannot be paired (an item with no key, a key that repeats, a run
+  that did not score it) has `{"error": "…"}` instead.
+- `a` and `b` take any run in the data directory, not only the ones `GET /v1/eval/runs` lists;
+  the console names an older run by its id.
+- `b` defaults to the newest run. `a` defaults to the run before it of the same eval, as
+  `eval compare previous` finds it.
+- `passed` is the verdict of `eval compare --fail-on-regression --significance`, at `alpha`
+  (0.05 by default, between 0 and 1) and `tolerance` (0 by default). With `significance=false`,
+  any drop past the tolerance fails.
+
+| Status | Meaning |
+|---|---|
+| `200` | the comparison. |
+| `400` | `alpha` or `tolerance` out of range. |
+| `404` | no runs yet, a run unknown here or not scored (the reason says which), or no run before `b` to default `a` to. |
 
 ## POST /v1/sql
 
@@ -364,6 +648,86 @@ Read-only DataFusion SQL over the store. Registered tables:
   `raw_attributes_json` (JSON string), ….
 - `scores` — the score store; `target_id` joins to `spans.span_id`
   (the OTel-native join).
+- `span_links` — one row per OTel span link: the span that carries it
+  (`trace_id`, `span_id`, `start_unix_nano`), the span it points to
+  (`linked_trace_id`, `linked_span_id`) and the link's own attributes
+  (`link_attributes_json`). See [Span links](#span-links).
+- `metrics` — the metrics store ([`POST /v1/metrics`](#post-v1metrics)): one row per stream
+  per closed minute, read from its blocks, with the columns in
+  [FORMAT.md § Metrics blocks](./FORMAT.md#metrics-blocks). A minute is here once it closes,
+  15 s after it ends. On a format-1 data-dir, or before the first minute closes, it is empty.
+
+### Spans beside the server's state
+
+`metrics.minute_unix` is the minute's start in Unix seconds, so a span's minute is
+`CAST(start_unix_nano / 60000000000 AS BIGINT) * 60`. `metrics` has a row per stream, and one
+model's metric can be several streams in a minute: two servers serving it, or labels beyond the
+model (a GPU's index, a finish reason). So reduce the metric to one row per minute and model
+first, then join, and each call is counted once:
+
+```sql
+-- calls, their mean latency, and vLLM's KV-cache use, minute by minute
+WITH kv AS (
+  SELECT minute_unix, model, max(gauge_max) AS kv_cache_max
+  FROM metrics
+  WHERE name = 'vllm:kv_cache_usage_perc'
+  GROUP BY minute_unix, model
+)
+SELECT kv.minute_unix,
+       count(*) AS calls,
+       avg((s.end_unix_nano - s.start_unix_nano) / 1000000) AS avg_ms,
+       max(kv.kv_cache_max) AS kv_cache_max
+FROM spans s JOIN kv
+  ON kv.minute_unix = CAST(s.start_unix_nano / 60000000000 AS BIGINT) * 60
+ AND kv.model = s.model
+GROUP BY kv.minute_unix ORDER BY kv.minute_unix
+```
+
+A gauge's minute is `gauge_last`, `gauge_min` and `gauge_max`; a counter's is `sum_delta`, its
+increase in the minute; a histogram's is `hist_count`, `hist_sum` and `hist_buckets` against
+`hist_bounds`. Reduce each the way it adds up across streams: a gauge by `max` or `avg`, a
+counter's `sum_delta` and a histogram's counts by `sum`.
+
+### Latency beside the server's state
+
+Why did p95 spike at 14:00? Put each minute's p95 beside what the server reported in it:
+
+```sql
+-- p95 latency by minute and model, beside vLLM's KV-cache peak in that minute, slowest first
+WITH lat AS (
+  SELECT CAST(start_unix_nano / 60000000000 AS BIGINT) * 60 AS minute_unix, model,
+         approx_percentile_cont(0.95) WITHIN GROUP (ORDER BY end_unix_nano - start_unix_nano) / 1e6 AS p95_ms,
+         count(*) AS calls
+  FROM spans WHERE model IS NOT NULL GROUP BY 1, 2),
+kv AS (
+  SELECT minute_unix, model, max(gauge_max) AS kv_cache_max
+  FROM metrics WHERE name = 'vllm:kv_cache_usage_perc' GROUP BY minute_unix, model)
+SELECT lat.minute_unix, lat.model, lat.calls, lat.p95_ms, kv.kv_cache_max
+FROM lat JOIN kv ON kv.minute_unix = lat.minute_unix AND kv.model = lat.model
+ORDER BY lat.p95_ms DESC
+```
+
+`evald latency --server-state` prints the same, and more: each minute's LLM calls by model (over
+`--since`, default 24 hours), with exact nearest-rank p50 and p95, beside the peak in that
+minute of:
+
+| Column | From |
+|---|---|
+| `kv cache` | `vllm:kv_cache_usage_perc` (a fraction, shown as a percentage) |
+| `running` | `vllm:num_requests_running`, `tgi_batch_current_size`, `llamacpp:requests_processing` |
+| `waiting` | `vllm:num_requests_waiting`, `tgi_queue_size`, `llamacpp:requests_deferred` |
+| `gpu busy` | each GPU's `DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO` (dcgm-exporter 4.9) or `DCGM_FI_PROF_GR_ENGINE_ACTIVE` (before it): the graphics engine's busy share; else, for a GPU that reports neither, `DCGM_FI_DEV_GPU_UTIL_RATIO`, or `DCGM_FI_DEV_GPU_UTIL` (a percentage) |
+
+The slowest minutes come first, up to `--limit`. A server's columns are the busiest server's
+that reports the model in that minute. When none does, a server that labels no model (TGI,
+llama.cpp) stands in. `gpu busy` is the busiest GPU's, whatever it serves. Unlike the recipe
+above, which takes every span with a model, it counts model calls only (an agent's or a tool's
+span is not one) and times them as `evald latency` does, so its p95 can differ from the recipe's.
+`--json` adds them as `server_state`:
+`minute_unix`, `model`, `calls`, `p50_ms`, `p95_ms`, `kv_cache_max`, `running_max`,
+`waiting_max` and `gpu_busy_max`, with fractions from 0 to 1 and `null` where nothing reported.
+The metrics come from a Collector's metrics pipeline
+([INFERENCE-SERVERS.md § Server state](./INFERENCE-SERVERS.md#server-state)).
 
 ### Any attribute is queryable
 
@@ -382,6 +746,47 @@ GROUP BY 1 ORDER BY usd DESC
 ```
 
 A key with a quote in it doubles the quote, as SQL does: `attr(raw_attributes_json, 'it''s')`.
+
+### Span links
+
+An OTel span link joins a span to another that caused it, in the same trace or another, where a
+parent is wrong or not enough: a sub-agent or a queued job to the request that started it, a
+model call to the provider's own trace (Claude Code links `claude_code.llm_request` to the
+Anthropic API's `traceresponse`), a workflow resumed after a wait to the run that paused. n8n
+keeps the resumed `workflow.execute` span in the paused one's trace, as its child, and also links
+it to the paused span with `n8n.continuation.reason = resume`, so a query can tell a resume from
+an ordinary child. Before 0.6 evald dropped links.
+
+evald keeps a span's links with the span, as the attribute `evald.links`: a JSON array of
+`{"trace_id", "span_id"}` (hex), in the order sent, with the link's `trace_state` and
+`attributes` when it has them. Up to 128 links per span are kept, the OTel SDKs' default limit.
+Those past it, those with no valid trace or span id, and those the SDK dropped are counted in
+`evald.links.dropped`. Kept as an attribute, the links ride the WAL, the Parquet blocks, merges
+and redaction like any other attribute, so the on-disk format is unchanged and an older evald
+keeps them through a merge. `evald.` keys are evald's: a span that carries links replaces an
+attribute a client sent under that name.
+
+The `span_links` view reads them back, one row per link, from the hot tier and cold Parquet alike
+(`tests/span_links.rs`). The link's attributes are JSON, read with `attr()`:
+
+```sql
+-- What caused this trace: each link, and the span it points to (NULL when evald never got it).
+SELECT l.linked_trace_id, c.name AS cause, attr(l.link_attributes_json, 'n8n.continuation.reason') AS reason
+FROM span_links l
+LEFT JOIN spans c ON c.trace_id = l.linked_trace_id AND c.span_id = l.linked_span_id
+WHERE l.trace_id = '4bf92f3577b34da6a3ce929d0e0e4736'
+
+-- What this span started: the links that point at it.
+SELECT s.trace_id, s.name
+FROM span_links l
+JOIN spans s ON s.trace_id = l.trace_id AND s.span_id = l.span_id
+WHERE l.linked_trace_id = '4bf92f3577b34da6a3ce929d0e0e4736' AND l.linked_span_id = '00f067aa0ba902b7'
+```
+
+The view skips the spans with no links by a substring test before it parses any JSON, so it costs
+one scan of `raw_attributes_json`. `links(raw_attributes_json)`, the function it unnests, is
+there for a query of your own. Anything under `evald.links` that is not a list of links (a
+client's own attribute of that name) gives no rows rather than an error.
 
 Body: `{"sql": "...", "limit": 1000}` — `limit` caps the **result** (default
 1 000, max 100 000; `truncated: true` when the tail was dropped), not the scan.
@@ -489,6 +894,20 @@ curl -s http://localhost:4318/metrics
 | `evald_log_records_total{outcome}` | counter | OTLP log records received, by what became of them: `span` or `score` (kept), `folded` (recognised, and covered by another record: an accepted tool decision, an assistant response), `unmapped` (not recognised; dropped under `--logs genai`), `off` (dropped under `--logs off`), `malformed` (an evaluation result too malformed to keep). Every outcome is published from start-up, zeros included. Counted when a request is mapped, so a request the store then refuses is counted again when it is retried. |
 | `evald_duplicate_calls_dropped_total` | counter | Spans dropped at ingest as a second copy of a call already stored: the same call sent as a log event and a span, or re-sent. |
 | `evald_redactions_total{rule}` | counter | Sensitive values rewritten on ingest, one series per rule. Counts **occurrences in the stored representation**, not distinct values — `input.value` is promoted to `input_value` *and* preserved in `raw_attributes`, so one email in a prompt is rewritten in both copies. Absent entirely when redaction is off. |
+| `evald_metric_points_total{outcome}` | counter | OTLP metric data points received ([`POST /v1/metrics`](#post-v1metrics), gRPC `MetricsService`), by what became of them: `accepted` (a resend included), `not_allowed` and `no_value` (dropped by policy, and acknowledged), or refused: `stream_cap`, `source_cap`, `late`, `future`, `unsupported`, `malformed`. Every outcome is published from start-up, zeros included. Absent while the metrics store is off, as are the series below. |
+| `evald_metric_streams_today` | gauge | Distinct metric streams opened today (UTC), across sources. Against `--metrics-max-streams` per source, it says how close a server is to its cap. |
+| `evald_metric_sources_today` | gauge | Distinct sources that opened a stream today (UTC). |
+| `evald_metric_minutes_closed_total` | counter | Minutes closed: checkpointed, and written when they held rows. |
+| `evald_metric_blocks_written_total` | counter | Metric blocks written durably under `metrics/`. |
+| `evald_metric_rows_written_total` | counter | Rollup rows written: one per stream per minute. |
+| `evald_metric_bytes_written_total` | counter | Bytes of metric blocks written. |
+| `evald_metric_write_failures_total` | counter | Checkpoint or block writes that failed; each loses its minute. Alert on any increase. |
+| `evald_metric_merges_total` | counter | Hour and day blocks written by merging a past period's blocks ([FORMAT.md § Metrics blocks](./FORMAT.md#metrics-blocks)). |
+| `evald_metric_merged_blocks_total` | counter | Blocks those merges replaced. |
+| `evald_metric_blocks_removed_total{reason}` | counter | Metric blocks removed: `merged` (replaced by a merge, removed at least `--cold-merge-grace-secs` after it) or `retention` (past `--metrics-retention`). |
+| `evald_metric_bytes_removed_total{reason}` | counter | Their bytes, by the same reasons. |
+| `evald_metric_maintenance_failures_total` | counter | Merges, removals and retention passes that failed. The blocks stay as they were and the next pass, a minute later, tries again; alert on a steady increase. |
+| `evald_metric_blocks` | gauge | Metric blocks a query reads, as of the last pass (about one per past day, one per past hour of today, and one per minute of this hour). Absent until the first pass, a minute after start. |
 
 ### LLM usage series
 
@@ -524,13 +943,14 @@ default 100; providers 16; services 32; and at most 2048 label tuples overall).
 | `evald_usage_labels_folded_total` | counter | Spans whose provider, model, service or tool label was folded into `other`. Non-zero means raise `--metrics-model-cap` or run one evald per fleet segment. |
 | `evald_tool_calls_total{gen_ai_tool_name,service_name}` | counter | Tool spans accepted. Tool names are capped at 64 and pairs at 512, past which a call counts under `other`. A call traced at two layers (a framework's tool span and the MCP span inside it) counts at each; the session rollup is the exact count. |
 | `evald_tool_call_errors_total{gen_ai_tool_name,service_name}` | counter | …of which carried an error status or an `error.type`. The ratio of the two is the tool-error rate. |
-| `evald_online_eval_considered_total` | counter | With `--online-eval`: model calls with an output that passed the spec's `only:` filter. |
+| `evald_online_eval_considered_total` | counter | With `--online-eval`: model calls with an output that passed the spec's `only:` filter. With `sample: session`: closed sessions with such a model call. |
 | `evald_online_eval_sampled_total{why}` | counter | …of which were picked for judging: `error`, `cost` (`always:`) or `rate`. |
-| `evald_online_eval_shed_total` | counter | Picked calls dropped because the judge queue was full. Ingest never waits; this is the cost of a judge slower than the sample. |
-| `evald_online_eval_judged_total{outcome}` | counter | (call, judge) pairs handled: `scored`, `failed` (the call failed), `unscorable` (the rail needs a field the call lacks), `budget` (the day's token cap was spent), `paused`. |
+| `evald_online_eval_shed_total` | counter | Picked calls (or sessions) dropped because the judge queue was full, or, with `sample: session`, new sessions dropped because 100,000 were already followed. Ingest never waits; this is the cost of a judge slower than the sample. |
+| `evald_online_eval_judged_total{outcome}` | counter | (call or session, judge) pairs handled: `scored`, `failed` (the call failed), `unscorable` (the rail needs a field the call lacks, or the session could not be read back), `budget` (the day's token cap was spent), `paused`. |
+| `evald_online_eval_open_sessions` | gauge | With `sample: session`: sessions seen and not yet idle. |
 | `evald_online_eval_tokens_total` | counter | Tokens the online judge calls spent. |
 | `evald_online_eval_tokens_today` / `evald_online_eval_daily_token_cap` | gauge | Spend so far this UTC day, and the cap. |
-| `evald_online_eval_queue_depth` | gauge | Picked calls waiting for the judge. |
+| `evald_online_eval_queue_depth` | gauge | Picked calls (or closed sessions) waiting for the judge. |
 | `evald_online_eval_colocated` | gauge | `1` once a production model call went to a judge endpoint's own server. |
 | `evald_online_eval_paused` | gauge | `1` while judging is paused for slow production calls on that server. |
 
@@ -586,20 +1006,56 @@ claude mcp add --transport http evald http://127.0.0.1:4318/mcp
 
 | Tool | Answers |
 |---|---|
-| `sql` | Read-only SQL over `spans` and `scores`, as [`POST /v1/sql`](#post-v1sql). |
+| `sql` | Read-only SQL over `spans`, `scores` and `metrics`, as [`POST /v1/sql`](#post-v1sql). |
 | `get_trace` | A trace's spans in start order, with its scores. |
 | `list_sessions`, `get_session` | The session rollups above. |
-| `cost_report` | `evald cost`: tokens and cost by model, user, session, service or provider. |
+| `cost_report` | `evald cost`: tokens and cost by model, user, session, service or provider, or by `version`, `prompt_version` or `attr:<key>`. |
 | `latency_report` | `evald latency`: model-call percentiles by model, provider or service. |
-| `compare_runs` | `evald eval compare`: per-evaluator delta between two eval runs, with a t-test where the runs carry statistics: `test` is `paired` (the same items in both runs, with `bootstrap_ci`) or `welch` (with `unpaired_because`). |
+| `compare_runs` | `evald eval compare`: per-evaluator delta between two eval runs, with a t-test where the runs carry statistics: `test` is `paired` (the same items in both runs, with `bootstrap_ci`) or `welch` (with `unpaired_because`). With `by` (`version`, `prompt_version`, `attr:<key>`), `run_a` and `run_b` are two values of that facet and the scores compared are those stored on each value's production traffic ([CONFIG.md](./CONFIG.md#compare-two-versions---by)). |
 | `failing_items` | A run's lowest per-item scores (below `below`, default 1), each with the span or trace it scored. |
-| `add_score` | Write a score onto a span, trace or session. **Only with `serve --mcp-allow-writes`**; otherwise it is not listed and a call is refused. |
 
-Every tool is read-only (`readOnlyHint`) except `add_score`. Results come as JSON text and as
-`structuredContent`; strings longer than 2,000 characters (a captured prompt) are cut and say so,
-so one trace cannot fill the agent's context. A failing tool returns `isError: true` with the
-reason. `GET` and `DELETE /mcp` are `405`. For a store no server holds, `evald mcp --data-dir`
-serves the same tools on stdio ([CONFIG.md](./CONFIG.md#evald-mcp)).
+Results come as JSON text and as `structuredContent`; strings longer than 2,000 characters (a
+captured prompt) are cut and say so, so one trace cannot fill the agent's context. A failing
+tool returns `isError: true` with the reason. `GET` and `DELETE /mcp` are `405`. For a store no
+server holds, `evald mcp --data-dir` serves the same tools on stdio
+([CONFIG.md](./CONFIG.md#evald-mcp)).
+
+### Write tools and their scopes
+
+The tools above only read. Each write tool sits behind its own scope, and **none is granted by
+default**. `serve --mcp-allow-writes=<scopes>` grants them, comma-separated
+([CONFIG.md](./CONFIG.md#evald-serve)). A tool whose scope is not granted is not listed, and a
+call to it is refused with JSON-RPC error `-32602`, which names the scope and the flag.
+
+| Tool | Scope | Does |
+|---|---|---|
+| `add_to_dataset` | `datasets` | Adds items to `<data_dir>/datasets/<dataset>.jsonl` and refreshes its manifest, recording the call as a source of kind `mcp`. The items are the rows of `sql` (mapped as [`evald dataset from-sql`](./CONFIG.md#evald-dataset-from-sql) maps them, with `map` for `--map`, at most 10,000 rows) or the dataset items given in `items`. It adds to an existing dataset unless `create: true`; an item whose input and expected output are already there is left out unless `dedupe: false`. `dataset` is a name of letters, digits, `.`, `_` and `-`, so the file stays in that directory. |
+| `add_score` | `scores` | Writes a score (`value`, or a `label`) onto a span, trace or session, as source `api`. |
+| `monitor_test` | `monitors` | Replays `rules` (a monitors file's YAML) over the last `since` (default `7d`), as [`evald monitor test`](./MONITORS.md#before-you-enable-a-rule-evald-monitor-test) does: each rule's windows, values and when it would have fired and resolved. At most 5,000 windows across all the rules (`step` makes them coarser). Nothing is sent and no state is written; it is behind a scope because each window is a query on the server. |
+| `run_eval` | `evals` | Runs the eval config at `config` as `evald eval run` does, and stores the run. The config, and the dataset it names, must be files under the eval root: the data directory (where `add_to_dataset` writes), or the directory `serve --mcp-eval-root` names. A path outside it, a `..` or a symlink out of it included, is refused before it is read, in the same words whether or not it exists. Returns its `run_id` (for `compare_runs` and `failing_items`), each evaluator's mean, pass rate and threshold, and `passed`. The config's [`budget:`](./CONFIG.md#budgets-and---resume) holds its judge calls: a run that reaches it does not store its scores, and the error names the run id that `evald eval run --resume` continues. |
+| *(none)* | `judge-calls` | Lets `run_eval` call its judges' endpoints, which sends the items off the machine. Without it a judge makes no call: each item is answered from the judge cache (as an earlier `eval run` left it), and an item the cache does not hold fails the run, its scores not stored. Needs `evals`. |
+
+`add_score` and `run_eval` write to the store, and `add_to_dataset` writes a file, so they are
+not `readOnlyHint`. Granting `evals` lets the agent make evald read eval configs and datasets
+under the eval root; granting `judge-calls` lets an agent-written config send them to any
+endpoint it names, within the egress policy ([`--offline`, `--egress-allow`](./CONFIG.md#outbound-calls---offline---egress-allow)).
+
+**Every call to a write tool is audited**, refused or not: a span of service `evald.mcp`, named
+`mcp <tool>`, whose attributes are `evald.mcp.tool`, `evald.mcp.scope`, `evald.mcp.outcome`
+(`ok`, `failed` or `refused`), `evald.mcp.arguments` (cut at 2,000 characters) and, unless it
+succeeded, `evald.mcp.error`, with an error status naming the outcome. The same goes to the log
+(`mcp: write refused` at warn). Read tools are not audited. The span is written once the call
+has ended, best-effort: a store that cannot take it logs a warning, and the call's answer
+stands. It passes through `--redact` like any span.
+
+`add_to_dataset` calls on one server run one at a time, so parallel calls to one dataset each
+keep their items.
+
+```sql
+SELECT start_unix_nano, attr(raw_attributes_json, 'evald.mcp.tool') AS tool,
+       attr(raw_attributes_json, 'evald.mcp.outcome') AS outcome
+FROM spans WHERE service_name = 'evald.mcp' ORDER BY start_unix_nano DESC
+```
 
 | Status | Meaning |
 |---|---|
@@ -611,19 +1067,19 @@ serves the same tools on stdio ([CONFIG.md](./CONFIG.md#evald-mcp)).
 ## Everything else — the embedded SPA
 
 Any `GET` not matched above falls through to the embedded single-page app
-(rust-embed; trace list → trace tree → scores, plus a SQL console) with an
+(rust-embed: traces, sessions, evals, scores, review, a SQL console and cost) with an
 `index.html` fallback for client-side routes. It is registered as the router
 **fallback**, so it can never shadow a `/v1/*` API route. Works air-gapped —
 all assets are compiled into the binary.
 
 The fallback is for a browser: any other method, and any path under `/v1/`, is
 `404 evald: no such endpoint: <METHOD> <path>`. So an OTLP exporter pointed at a
-signal evald does not take (`POST /v1/metrics`) sees a failure instead of a `200`
+signal evald does not take (`POST /v1/profiles`) sees a failure instead of a `200`
 it would read as accepted.
 
 ```bash
 curl -s -o /dev/null -w '%{http_code} %{content_type}\n' http://localhost:4318/
 # -> 200 text/html; charset=utf-8
-curl -s -o /dev/null -w '%{http_code}\n' -X POST http://localhost:4318/v1/metrics
+curl -s -o /dev/null -w '%{http_code}\n' -X POST http://localhost:4318/v1/profiles
 # -> 404
 ```

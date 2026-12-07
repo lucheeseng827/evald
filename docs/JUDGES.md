@@ -98,10 +98,14 @@ judges:
 A judge's scores are evidence only once you know how often it agrees with a person on **your**
 items. With 50-100 labelled items:
 
-1. **Label.** Put the items in a dataset with ids and their `span_id`s, and annotate those spans
-   with a human score (`POST /v1/span_annotations`, or the UI).
+1. **Label.** Put the items in a dataset with ids and their `span_id`s, and label those spans by
+   hand: `evald review --rubric correct=pass --reviewer you --sql "SELECT span_id FROM …"`, the
+   console's Review view, or `POST /v1/span_annotations`
+   ([CONFIG.md § evald review](./CONFIG.md#evald-review)). With a second reviewer on the same
+   queue, `eval calibrate` also says how well the two of you agree, which is the most a judge can
+   be expected to match.
 2. **Judge them**: `evald eval run --config judge-selene.yaml`.
-3. **Compare**: `evald eval calibrate --judge judge_qa_correctness --pass-threshold 0.5`. Read
+3. **Compare**: `evald eval calibrate --judge judge_qa_correctness --human correct`. Read
    the bias (does it over-score?), the MAE, and **Cohen's kappa** for pass/fail: agreement beyond
    what the two sides' own pass rates give by chance. A judge that passes everything agrees with a
    mostly-passing label set and scores a kappa of 0.

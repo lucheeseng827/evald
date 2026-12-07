@@ -123,3 +123,153 @@ export function fmtBytes(b?: number): string {
   while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
   return `${n.toFixed(n < 10 ? 1 : 0)} ${u[i]}`;
 }
+
+// ---- sessions (GET /v1/sessions) and datasets (/v1/datasets) -------------
+/** One agent session rolled up, as `evald sessions` prints it (src/sessions.rs). */
+export interface SessionRollup {
+  session_id: string;
+  span_count: number;
+  trace_count: number;
+  cost_usd?: number;
+  tokens?: Tokens;
+  start_unix_nano: number;
+  end_unix_nano: number;
+  llm_calls: number;
+  llm_errors: number;
+  tool_calls: number;
+  tool_errors: number;
+  models: string[];
+  tools: Record<string, number>;
+  agents?: string[];
+  steps_per_trace: number;
+  tool_error_rate?: number;
+  repeated_tool_calls: number;
+  longest_repeat_run: number;
+  loop_suspected: boolean;
+  scanned: number;
+  truncated: boolean;
+}
+
+export interface DatasetListed { name: string; items?: number; hash?: string }
+export interface DatasetAdded { dataset: string; path: string; added: number; duplicates: number; total: number; hash: string }
+
+/** Add items to `<data_dir>/datasets/<name>.jsonl`: the same write as `evald dataset from-sql
+ * --append` and MCP `add_to_dataset`. A session item is `{ session_id }`: `eval run` scores the
+ * session as it ran. */
+export function addToDataset(name: string, items: Record<string, unknown>[]): Promise<DatasetAdded> {
+  return api<DatasetAdded>("/v1/datasets/" + encodeURIComponent(name) + "/items", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ items }),
+  });
+}
+
+/** A saved query (`<data_dir>/queries/<name>.sql`): GET /v1/queries. */
+export interface SavedQuery { name: string; sql: string; modified_unix_ms: number }
+
+/** Save `sql` as `name`, replacing one of that name: the same file `evald query --save` writes. */
+export function saveQuery(name: string, sql: string): Promise<{ name: string }> {
+  return api<{ name: string }>("/v1/queries/" + encodeURIComponent(name), {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ sql }),
+  });
+}
+
+export function deleteQuery(name: string): Promise<unknown> {
+  return api("/v1/queries/" + encodeURIComponent(name), { method: "DELETE" });
+}
+
+/** A string as a SQL literal: quoted, its quotes doubled. */
+export const sqlString = (s: string): string => "'" + s.replace(/'/g, "''") + "'";
+
+// ---- eval runs (GET /v1/eval/runs, GET /v1/eval/compare) ----
+export interface RunListed {
+  run_id: string;
+  name?: string | null;
+  ts_unix_nano: number;
+  items?: number | null;
+  dataset?: string | null;
+  dataset_hash?: string | null;
+  /** Each evaluator's mean; empty for a run that stopped before it was scored. */
+  means: Record<string, number>;
+}
+/** One row of `eval compare`: an evaluator in run A against run B. */
+export interface CompareRow {
+  name: string;
+  a: number | null;
+  b: number | null;
+  delta: number | null;
+  n_a?: number | null;
+  n_b?: number | null;
+  test?: string | null;
+  p_value?: number | null;
+  ci_low?: number | null;
+  ci_high?: number | null;
+  regressed: boolean;
+}
+export interface ItemTarget { type: "span" | "trace" | "session"; id: string }
+export interface ItemPair { key: string; a: number; b: number; delta: number; target: ItemTarget | null }
+export type EvaluatorItems = { pairs: ItemPair[]; only_a: number; only_b: number } | { error: string };
+export interface JudgeChange { judge: string; what: string; a?: string | null; b?: string | null }
+export interface DatasetChange {
+  dataset_a?: string | null; dataset_b?: string | null;
+  cases_a: string; cases_b: string;
+  items_a?: number | null; items_b?: number | null;
+}
+/** `eval compare --json`'s document, with each evaluator's paired items. */
+export interface CompareDoc {
+  run_a: string;
+  run_b: string;
+  passed: boolean;
+  alpha: number;
+  evaluators: CompareRow[];
+  judge_changes: JudgeChange[];
+  dataset_change: DatasetChange | null;
+  items: Record<string, EvaluatorItems>;
+}
+
+// ---- review queue (`evald review`, POST /v1/review/*) --------------------
+export type ReviewScale = { kind: "pass" } | { kind: "range"; min: number; max: number };
+export interface RubricItem { name: string; scale: ReviewScale; spec: string }
+export interface ReviewItem {
+  target_type: "span" | "trace" | "session";
+  target_id: string;
+  name?: string | null;
+  model?: string | null;
+  input?: string | null;
+  output?: string | null;
+  spans: number;
+  errors: number;
+  found: boolean;
+  /** This reviewer's labels so far, as typed. */
+  labels: Record<string, number>;
+}
+export interface ReviewQueue {
+  reviewer: string;
+  rubric: RubricItem[];
+  items: ReviewItem[];
+  population: number;
+  queued: number;
+  done: number;
+}
+export interface ReviewSpec { sql?: string; sample?: number; rubric: string[]; reviewer: string; all?: boolean }
+
+export function reviewQueue(spec: ReviewSpec): Promise<ReviewQueue> {
+  return api<ReviewQueue>("/v1/review/queue", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(spec),
+  });
+}
+
+export function reviewLabel(body: {
+  target_type: string; target_id: string; reviewer: string; rubric: string[];
+  values: Record<string, number>; comment?: string;
+}): Promise<{ ids: string[] }> {
+  return api<{ ids: string[] }>("/v1/review/labels", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}

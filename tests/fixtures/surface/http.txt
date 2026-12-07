@@ -4,6 +4,7 @@ GET /healthz
 GET /readyz
 POST /v1/traces
 POST /v1/logs
+POST /v1/metrics
 GET /v1/spans
 GET /v1/traces/{trace_id}
 GET /v1/traces/{trace_id}/scores
@@ -13,6 +14,15 @@ POST /v1/scores
 GET /v1/scores
 GET /v1/scores/{id}
 POST /v1/span_annotations
+POST /v1/review/queue
+POST /v1/review/labels
+GET /v1/datasets
+POST /v1/datasets/{name}/items
+GET /v1/eval/runs
+GET /v1/eval/compare
+GET /v1/queries
+PUT /v1/queries/{name}
+DELETE /v1/queries/{name}
 POST /v1/sql
 GET /v1/stats
 GET /v1/meta

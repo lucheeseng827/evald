@@ -99,6 +99,11 @@ struct Acc {
     tools: HashMap<String, ToolCall>,
     models: BTreeSet<String>,
     agents: BTreeSet<String>,
+    /// The latest-ending model call, and its answer if it recorded one: a trajectory's final
+    /// output.
+    last_output: Option<(u64, Option<String>)>,
+    /// The earliest-starting model call's prompt, for a trajectory's goal.
+    first_input: Option<(u64, String)>,
 }
 
 /// One tool call, merged over every copy of it (`Acc::add`).
@@ -133,6 +138,8 @@ impl Default for Acc {
             tools: HashMap::new(),
             models: BTreeSet::new(),
             agents: BTreeSet::new(),
+            last_output: None,
+            first_input: None,
         }
     }
 }
@@ -158,6 +165,25 @@ impl Acc {
             self.llm_errors += usize::from(s.status_code == 2);
             if let Some(m) = &s.model {
                 self.models.insert(m.clone());
+            }
+            // The last call's answer, or none: an earlier reply is not the final answer of a
+            // session whose last call said nothing.
+            if self
+                .last_output
+                .as_ref()
+                .is_none_or(|(end, _)| s.end_unix_nano >= *end)
+            {
+                let answer = s.output_value.clone().filter(|o| !o.is_empty());
+                self.last_output = Some((s.end_unix_nano, answer));
+            }
+            if let Some(i) = s.input_value.as_deref().filter(|i| !i.is_empty()) {
+                if self
+                    .first_input
+                    .as_ref()
+                    .is_none_or(|(start, _)| s.start_unix_nano < *start)
+                {
+                    self.first_input = Some((s.start_unix_nano, i.to_string()));
+                }
             }
         } else if crate::agent::is_kind(s, "TOOL") {
             let id = crate::agent::tool_call_id(s);
@@ -230,6 +256,57 @@ impl Acc {
     }
 }
 
+impl Acc {
+    /// The tool calls in the order they started, with what surrounded them.
+    fn into_trajectory(self, truncated: bool) -> crate::trajectory::Trajectory {
+        let mut calls = merge_nested(self.tools);
+        let (_, longest_repeat_run) = repeats(&calls);
+        calls.sort_by(|a, b| {
+            (a.start, a.trace_id.as_str(), a.span_id.as_str()).cmp(&(
+                b.start,
+                b.trace_id.as_str(),
+                b.span_id.as_str(),
+            ))
+        });
+        crate::trajectory::Trajectory {
+            steps: calls
+                .into_iter()
+                .map(|c| crate::trajectory::Step {
+                    name: c.name,
+                    arguments: c.arguments,
+                    failed: c.failed,
+                    trace_id: c.trace_id,
+                    span_id: c.span_id,
+                })
+                .collect(),
+            model_calls: self.llm_calls,
+            model_errors: self.llm_errors,
+            cost_usd: self.cost,
+            start_unix_nano: self.start,
+            end_unix_nano: self.end,
+            longest_repeat_run,
+            final_output: self.last_output.and_then(|(_, o)| o),
+            first_input: self.first_input.map(|(_, i)| i),
+            span_count: self.span_count,
+            truncated,
+        }
+    }
+}
+
+/// The trajectory of the spans `keep` selects (a session's, or a trace's), built by the same
+/// merge as the session rollup; `None` when it selects none.
+pub fn trajectory(
+    spans: &[NormalizedSpan],
+    keep: impl Fn(&NormalizedSpan) -> bool,
+    truncated: bool,
+) -> Option<crate::trajectory::Trajectory> {
+    let mut acc = Acc::default();
+    for s in spans.iter().filter(|s| keep(s)) {
+        acc.add(s);
+    }
+    (acc.span_count > 0).then(|| acc.into_trajectory(truncated))
+}
+
 /// Fold a tool span without a call id into its parent when the parent is a tool span of the
 /// same tool: one call traced at two layers. The merged call failed if either copy did.
 fn merge_nested(tools: HashMap<String, ToolCall>) -> Vec<ToolCall> {
@@ -261,15 +338,31 @@ fn merge_nested(tools: HashMap<String, ToolCall>) -> Vec<ToolCall> {
         }
     }
     let mut failed_into = vec![false; calls.len()];
+    // A layer that recorded the arguments lends them to the call when its own copy did not (an
+    // agent framework's tool span over the MCP `tools/call` span that has them): the earliest
+    // such copy, by start and span id, so the choice is the same on every read.
+    let mut args_into: Vec<Option<(u64, String, String)>> = vec![None; calls.len()];
     for (i, target) in into.iter().enumerate() {
         if let Some(t) = target {
             failed_into[*t] |= calls[i].failed;
+            if let Some(a) = &calls[i].arguments {
+                let candidate = (calls[i].start, calls[i].span_id.clone(), a.clone());
+                if args_into[*t]
+                    .as_ref()
+                    .is_none_or(|(s, id, _)| (candidate.0, &candidate.1) < (*s, id))
+                {
+                    args_into[*t] = Some(candidate);
+                }
+            }
         }
     }
     let mut out = Vec::with_capacity(calls.len());
     for (i, mut c) in calls.drain(..).enumerate() {
         if into[i].is_none() {
             c.failed |= failed_into[i];
+            if c.arguments.is_none() {
+                c.arguments = args_into[i].take().map(|(_, _, a)| a);
+            }
             out.push(c);
         }
     }

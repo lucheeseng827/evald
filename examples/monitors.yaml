@@ -1,0 +1,96 @@
+# Monitors for `evald serve --monitors examples/monitors.yaml` (docs/MONITORS.md).
+#
+# Backtest before you enable them:
+#   evald monitor test examples/monitors.yaml --since 30d --data-dir ./evald-data
+#
+# Each query returns one row per group: the group's columns and a numeric `value`. {start} and
+# {end} are the window's bounds in unix nanoseconds. The filters on service_name keep evald's
+# own spans (evald.monitor, evald.egress, evald.judge) out of what is measured; COALESCE keeps a
+# span sent with no service name in (`NULL NOT LIKE …` is NULL, which would drop it).
+
+webhooks:
+  - name: oncall
+    url: https://alerts.example.internal/hooks/evald
+    secret_env: EVALD_MONITOR_SECRET   # at least 16 bytes; signs each body (X-Evald-Signature)
+    timeout_secs: 10
+
+monitors:
+  # Cost per session: a runaway agent loop.
+  - name: session-cost
+    sql: |
+      SELECT session_id AS session, SUM(cost_usd) AS value
+      FROM spans
+      WHERE start_unix_nano >= {start} AND start_unix_nano < {end}
+        AND session_id IS NOT NULL
+        AND COALESCE(service_name, '') NOT LIKE 'evald.%'
+      GROUP BY session_id
+    group_by: [session]
+    above: 5.0
+    window: 1h
+    every: 5m
+    summary: "session {session} spent ${value} in the last hour"
+    webhook: oncall
+
+  # Judge pass rate, per judge, once there are enough scores to mean something.
+  - name: judge-pass-rate
+    sql: |
+      SELECT name AS judge, AVG(CASE WHEN num_value >= 0.5 THEN 1.0 ELSE 0.0 END) AS value
+      FROM scores
+      WHERE ts_unix_nano >= {start} AND ts_unix_nano < {end}
+        AND source = 'eval' AND num_value IS NOT NULL
+      GROUP BY name
+      HAVING COUNT(*) >= 20
+    group_by: [judge]
+    below: 0.8
+    window: 6h
+    every: 15m
+    severity: page
+    webhook: oncall
+
+  # p95 latency of model calls, per model, in milliseconds.
+  - name: p95-latency
+    sql: |
+      SELECT model,
+             approx_percentile_cont(0.95) WITHIN GROUP
+               (ORDER BY (end_unix_nano - start_unix_nano) / 1000000.0) AS value
+      FROM spans
+      WHERE start_unix_nano >= {start} AND start_unix_nano < {end}
+        AND oi_kind = 'LLM' AND model IS NOT NULL
+      GROUP BY model
+      HAVING COUNT(*) >= 50
+    group_by: [model]
+    above: 8000
+    window: 30m
+    every: 5m
+    webhook: oncall
+
+  # Error rate of model calls, per model.
+  - name: error-rate
+    sql: |
+      SELECT model, AVG(CASE WHEN status_code = 2 THEN 1.0 ELSE 0.0 END) AS value
+      FROM spans
+      WHERE start_unix_nano >= {start} AND start_unix_nano < {end}
+        AND oi_kind = 'LLM' AND model IS NOT NULL
+      GROUP BY model
+      HAVING COUNT(*) >= 50
+    group_by: [model]
+    above: 0.05
+    window: 15m
+    every: 5m
+    cooldown: 1h
+    webhook: oncall
+
+  # Model calls with no price: the cost dashboards undercount until the price table knows them.
+  # No webhook: it is recorded (service evald.monitor) and logged, and the default build runs it.
+  - name: unpriced-calls
+    sql: |
+      SELECT COALESCE(model, '(none)') AS model, COUNT(*) AS value
+      FROM spans
+      WHERE start_unix_nano >= {start} AND start_unix_nano < {end}
+        AND oi_kind = 'LLM' AND cost_usd IS NULL
+      GROUP BY COALESCE(model, '(none)')
+    group_by: [model]
+    above: 0
+    window: 1h
+    every: 15m
+    severity: info

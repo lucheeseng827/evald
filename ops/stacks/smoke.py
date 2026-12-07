@@ -5,10 +5,12 @@ is for, and tear it down.
     python3 ops/stacks/smoke.py vllm-cpu [--image evald:judge] [--keep]
     python3 ops/stacks/smoke.py ollama   [--image evald:judge] [--model qwen2.5:0.5b] [--keep]
 
-vllm-cpu  The vLLM stack with vLLM replaced by a CPU stand-in that emits vLLM's span and metric
-          shapes (vllm/smoke/fake_vllm.py): app calls carrying `traceparent` -> vLLM's spans ->
-          the collector -> evald, with each server span under the app's; Prometheus scraping
-          evald and vLLM; the board provisioned in Grafana.
+vllm-cpu  The vLLM stack with vLLM and the GPUs' exporter replaced by CPU stand-ins that emit
+          their span and metric shapes (vllm/smoke/fake_vllm.py, fake_dcgm.py): app calls
+          carrying `traceparent` -> vLLM's spans -> the collector -> evald, with each server
+          span under the app's; the collector scraping vLLM's and the GPUs' metrics into
+          evald's metrics store, filtered to the serving series, and each minute's p95 beside
+          the KV cache; Prometheus scraping evald and vLLM; the board provisioned in Grafana.
 ollama    The Ollama stack for real: a small model pulled, `evald judge probe` on it, and an
           `eval run` judged by it.
 
@@ -147,6 +149,45 @@ def smoke_vllm_cpu(stack):
     if tokens[0]["t"] != calls * 52:
         fail(f"tokens counted {tokens[0]['t']}, not {calls * 52} (once per call)")
     log("each call's tokens counted once")
+
+    # The collector's metrics pipeline: vLLM's and the GPUs' series, scraped every 15 s, filtered
+    # to the serving ones, kept by evald a minute at a time. A minute is in `metrics` once it
+    # closes, 15 s after it ends.
+    def metric_names():
+        names = {r["name"] for r in sql("SELECT DISTINCT name FROM metrics")}
+        return names if {"vllm:kv_cache_usage_perc", "DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO"} <= names else None
+    names = until("vLLM's and the GPUs' metrics in evald", metric_names, timeout=240)
+    if any(not (n.startswith("vllm:") or n.startswith("DCGM_FI_")) for n in names):
+        fail(f"the collector's filter let other series through: {sorted(names)}")
+    code, body = http("GET", "http://127.0.0.1:4320/metrics")
+    refused = [l for l in body.splitlines()
+               if l.startswith('evald_metric_points_total{outcome="not_allowed"}')]
+    if code != 200 or not refused or float(refused[0].split()[-1]) != 0:
+        fail(f"evald refused scraped points as not allowed: {refused or body[:200]}")
+    log(f"evald holds {len(names)} vLLM and GPU series by the minute, and refused none")
+
+    # Each minute's p95 beside the KV cache: the join docs/API.md gives. Calls now, in a minute
+    # the collector is scraping, then wait for that minute to close.
+    for _ in range(3):
+        trace_id, span_id = os.urandom(16).hex(), os.urandom(8).hex()
+        start = time.time_ns()
+        http("POST", "http://127.0.0.1:8000/v1/chat/completions",
+             {"model": "Qwen2.5-7B-Instruct", "messages": [{"role": "user", "content": "hi"}]},
+             {"traceparent": f"00-{trace_id}-{span_id}-01"})
+        http("POST", "http://127.0.0.1:4318/v1/traces",
+             otlp_client_span(trace_id, span_id, start, time.time_ns()))
+    joined = (
+        "WITH lat AS (SELECT CAST(start_unix_nano / 60000000000 AS BIGINT) * 60 AS minute_unix, "
+        "model, count(*) AS calls FROM spans WHERE model IS NOT NULL GROUP BY 1, 2), "
+        "kv AS (SELECT minute_unix, model, max(gauge_max) AS kv_cache_max FROM metrics "
+        "WHERE name = 'vllm:kv_cache_usage_perc' GROUP BY minute_unix, model) "
+        "SELECT lat.minute_unix, lat.calls, kv.kv_cache_max FROM lat JOIN kv "
+        "ON kv.minute_unix = lat.minute_unix AND kv.model = lat.model"
+    )
+    rows = until("calls beside the KV cache by minute", lambda: sql(joined), timeout=180)
+    if not all(r["kv_cache_max"] == 0.12 for r in rows):
+        fail(f"the KV cache beside the calls is not the fake vLLM's 0.12: {rows}")
+    log(f"{sum(r['calls'] for r in rows)} call(s) sit beside vLLM's KV cache, by the minute")
 
     def targets_up():
         code, body = http("GET", "http://127.0.0.1:9090/api/v1/targets")

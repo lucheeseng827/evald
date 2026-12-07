@@ -4,7 +4,8 @@
 The baseline is a TRIMMED copy of the LiteLLM `model_prices_and_context_window.json`
 (MIT, Copyright (c) 2023 Berri AI; see NOTICE): only text-model entries that carry a
 per-token price, and only the fields evald prices with (input, output, cache read,
-cache write, reasoning output, and the above-N-tokens tiers of those). It keeps the
+cache write, reasoning output, the above-N-tokens tiers of those, and each of those on the
+batch, flex and priority service tiers: `…_batches`, `…_flex`, `…_priority`). It keeps the
 LiteLLM shape on purpose, so `--price-table <file>` accepts the upstream file (or any
 subset of it) unchanged.
 
@@ -39,12 +40,21 @@ BASE_KEYS = (
     "cache_creation_input_token_cost",
     "output_cost_per_reasoning_token",
 )
+# A key priced on a service tier: input_cost_per_token_flex, output_cost_per_token_batches, ...
+SERVICE = re.compile(r"^(.*?)(_batches|_flex|_priority)$")
 # input_cost_per_token_above_200k_tokens, cache_read_input_token_cost_above_272k_tokens, ...
-# (not the *_priority / *_flex / *_1hr variants, which evald does not price).
+# (not the *_above_1hr cache variants, which evald does not price).
 TIER = re.compile(
     r"^(input_cost_per_token|output_cost_per_token|cache_read_input_token_cost|"
     r"cache_creation_input_token_cost)_above_(\d+k?)_tokens$"
 )
+
+
+def priced(k):
+    """Whether evald prices with key `k`: a base or above-N key, on any service tier."""
+    m = SERVICE.match(k)
+    base = m.group(1) if m else k
+    return base in BASE_KEYS or bool(TIER.match(base))
 
 
 def gh(*args):
@@ -99,7 +109,7 @@ def main():
         for k, v in e.items():
             if not isinstance(v, (int, float)) or isinstance(v, bool):
                 continue
-            if k in BASE_KEYS or TIER.match(k):
+            if priced(k):
                 keep[k] = v
         if "input_cost_per_token" in keep or "output_cost_per_token" in keep:
             out[name] = dict(sorted(keep.items()))

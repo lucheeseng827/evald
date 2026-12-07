@@ -205,6 +205,28 @@ impl Server {
         compact_interval_secs: u64,
         extra: &[&str],
     ) -> Result<Server, String> {
+        Self::start_with_env(
+            bin,
+            data_dir,
+            stderr_log,
+            seal_threshold,
+            compact_interval_secs,
+            extra,
+            &[],
+        )
+    }
+
+    /// [`Server::start_with`], with `env` set in the server's environment (after the `EVALD_*`
+    /// namespace is stripped, so a test can set one of those too).
+    pub fn start_with_env(
+        bin: &str,
+        data_dir: &Path,
+        stderr_log: PathBuf,
+        seal_threshold: u64,
+        compact_interval_secs: u64,
+        extra: &[&str],
+        env: &[(&str, &str)],
+    ) -> Result<Server, String> {
         let port = free_port();
         let stderr_file = std::fs::File::create(&stderr_log).expect("create server stderr log");
 
@@ -249,6 +271,7 @@ impl Server {
                 cmd.env_remove(key);
             }
         }
+        cmd.envs(env.iter().copied());
 
         let mut child = cmd.spawn().expect("spawn evald serve");
         if !wait_listening(port, Duration::from_secs(30)) {

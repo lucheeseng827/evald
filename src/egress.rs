@@ -178,6 +178,13 @@ pub fn policy() -> &'static Policy {
     POLICY.get_or_init(Policy::default)
 }
 
+/// Whether a URL's host (no port, no brackets) names this machine: `localhost` or a loopback
+/// address (`127.0.0.0/8`, `::1`).
+pub fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Why a call was made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Purpose {
@@ -189,6 +196,10 @@ pub enum Purpose {
     Probe,
     /// `evald replay`.
     Replay,
+    /// A monitor's webhook in `serve --monitors`.
+    Monitor,
+    /// `evald export` to an object store, or `serve --export-to` (feature `objstore`).
+    Export,
 }
 
 impl Purpose {
@@ -198,6 +209,8 @@ impl Purpose {
             Purpose::OnlineJudge => "online-judge",
             Purpose::Probe => "probe",
             Purpose::Replay => "replay",
+            Purpose::Monitor => "monitor",
+            Purpose::Export => "export",
         }
     }
 }
@@ -325,8 +338,17 @@ pub fn spans(records: &[Record], run: &str) -> Vec<NormalizedSpan> {
     })
 }
 
+/// Whether this build has an HTTP client at all: the egress door's HTTP side is compiled with
+/// the `judge` feature (judge calls, replays), the `webhook` feature (monitor alerts) or the
+/// `objstore` feature (export to a bucket).
+pub const HTTP_CLIENT: bool = cfg!(any(
+    feature = "judge",
+    feature = "webhook",
+    feature = "objstore"
+));
+
 /// One row of `evald egress report`: a destination and what went to it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct ReportRow {
     pub host: String,
     pub ip: String,
@@ -360,7 +382,11 @@ fn attr_sql(key: &str, numeric: bool) -> String {
 }
 
 /// Where data went since `since_unix_nano`, by destination and purpose, from the ledger.
-pub async fn report(store: &Store, since_unix_nano: u64) -> anyhow::Result<Vec<ReportRow>> {
+pub async fn report(
+    store: &Store,
+    since_unix_nano: u64,
+    until_unix_nano: u64,
+) -> anyhow::Result<Vec<ReportRow>> {
     let sql = format!(
         "SELECT host, ip, jurisdiction, purpose, COUNT(*) AS calls, \
                 SUM(CASE WHEN outcome = 'refused' THEN 1 ELSE 0 END) AS refused, \
@@ -370,7 +396,8 @@ pub async fn report(store: &Store, since_unix_nano: u64) -> anyhow::Result<Vec<R
          FROM (SELECT {} AS host, {} AS ip, {} AS jurisdiction, {} AS purpose, {} AS outcome, \
                       {} AS bytes_out, {} AS bytes_in, start_unix_nano \
                FROM spans WHERE service_name = '{EGRESS_SERVICE}' \
-                 AND start_unix_nano >= {since_unix_nano}) \
+                 AND start_unix_nano >= {since_unix_nano} \
+                 AND start_unix_nano <= {until_unix_nano}) \
          GROUP BY host, ip, jurisdiction, purpose \
          ORDER BY bytes_out DESC, calls DESC",
         attr_sql("server.address", false),
@@ -412,7 +439,11 @@ fn utc(ns: u64) -> String {
 }
 
 /// `evald egress report`.
-pub async fn report_command(data_dir: &Path, since: std::time::Duration) -> anyhow::Result<()> {
+pub async fn report_command(
+    data_dir: &Path,
+    since: std::time::Duration,
+    as_json: bool,
+) -> anyhow::Result<()> {
     let store = Store::open(
         data_dir,
         StoreConfig {
@@ -425,7 +456,19 @@ pub async fn report_command(data_dir: &Path, since: std::time::Duration) -> anyh
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as u64);
     let since_ns = now.saturating_sub(since.as_nanos().min(u64::MAX as u128) as u64);
-    let rows = report(&store, since_ns).await?;
+    let rows = report(&store, since_ns, now).await?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "since_unix_nano": since_ns,
+                "until_unix_nano": now,
+                "http_client": HTTP_CLIENT,
+                "rows": rows,
+            }))?
+        );
+        return Ok(());
+    }
     println!(
         "\nevald egress report — the last {:.1} d, from evald's own ledger",
         since.as_secs_f64() / 86_400.0
@@ -433,7 +476,7 @@ pub async fn report_command(data_dir: &Path, since: std::time::Duration) -> anyh
     if rows.is_empty() {
         println!(
             "  no outbound call recorded{}",
-            if cfg!(feature = "judge") {
+            if HTTP_CLIENT {
                 ""
             } else {
                 " (and this build has no HTTP client: it can make none)"
@@ -474,6 +517,138 @@ pub async fn report_command(data_dir: &Path, since: std::time::Duration) -> anyh
          stopped by --egress-allow or --offline before they connected."
     );
     Ok(())
+}
+
+/// The outbound HTTP client every opt-in network path builds through: the judge backend
+/// (`judge`), monitor webhooks (`webhook`) and export to a bucket (`objstore`). One door, so a
+/// webhook or an upload is held to exactly what a judge call is: the allowlist, `--offline`,
+/// the address pin, no proxy under a list, and no redirects. The default build has none of
+/// these features, and so none of this.
+#[cfg(any(feature = "judge", feature = "webhook", feature = "objstore"))]
+pub mod client {
+    use std::collections::BTreeMap;
+    use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+    use std::path::Path;
+    use std::time::Duration;
+
+    use anyhow::Context;
+
+    /// What a client is built for. `kind` and `name` are how an error names it
+    /// (`endpoint "gpu-box"`, `webhook "oncall"`).
+    pub struct Target<'a> {
+        pub kind: &'static str,
+        pub name: &'a str,
+        pub url: &'a str,
+        pub timeout: Duration,
+        pub ca_file: Option<&'a Path>,
+        pub client_cert: Option<&'a Path>,
+        pub client_key: Option<&'a Path>,
+        pub headers: &'a BTreeMap<String, String>,
+        /// Connect without any proxy variable, whatever the policy. A webhook on this machine
+        /// sets it: plain `http://` is allowed there only because the call stays on the machine,
+        /// and a proxy would carry it, in the clear, to a host that is not.
+        pub direct: bool,
+    }
+
+    /// `host` and port of a URL (the scheme's default port when none is written).
+    pub fn host_port(url: &str) -> (String, u16) {
+        match reqwest::Url::parse(url) {
+            Ok(u) => (
+                u.host_str()
+                    .unwrap_or("")
+                    .trim_matches(['[', ']'])
+                    .to_string(),
+                u.port_or_known_default().unwrap_or(0),
+            ),
+            Err(_) => (url.to_string(), 0),
+        }
+    }
+
+    /// The egress door for one URL ([`super::Policy`]): `Ok(Some(addr))` to pin the client to
+    /// the address the allowlist admitted, `Ok(None)` when calls are not restricted, `Err` when
+    /// the call may not be made. `--offline` refuses without resolving anything.
+    pub fn admit(url: &str) -> Result<Option<SocketAddr>, String> {
+        let policy = super::policy();
+        if !policy.offline && !policy.restricts() {
+            return Ok(None);
+        }
+        let (host, port) = host_port(url);
+        let literal = host.parse::<IpAddr>().ok();
+        let addrs: Vec<IpAddr> = match literal {
+            Some(ip) => vec![ip],
+            None if policy.offline => Vec::new(),
+            None => (host.as_str(), port)
+                .to_socket_addrs()
+                .map(|it| it.map(|a| a.ip()).collect())
+                .unwrap_or_default(),
+        };
+        let chosen = policy.admit(&host, &addrs)?;
+        Ok(chosen.map(|ip| SocketAddr::new(ip, port)))
+    }
+
+    /// A client for `t`, pinned to `pinned` when the door chose an address.
+    pub fn build(t: &Target, pinned: Option<SocketAddr>) -> anyhow::Result<reqwest::Client> {
+        let (kind, name) = (t.kind, t.name);
+        // No redirects: reqwest drops `Authorization` on a cross-host hop but not `x-api-key`,
+        // so a followed redirect could carry the key elsewhere, and it would leave the address
+        // the door admitted. A 3xx fails the call instead.
+        let mut b = reqwest::Client::builder()
+            .timeout(t.timeout)
+            .redirect(reqwest::redirect::Policy::none());
+        // Under an allowlist the client connects only to the address the door admitted, so no
+        // HTTP(S)_PROXY / ALL_PROXY from the environment: a proxy is a connection to a host the
+        // list does not name, and it would carry the call to wherever it was asked to.
+        // A target that asked to be reached directly ([`Target::direct`]) is too.
+        if pinned.is_some() || super::policy().restricts() || t.direct {
+            b = b.no_proxy();
+        }
+        if let Some(addr) = pinned {
+            let (host, _) = host_port(t.url);
+            if host.parse::<IpAddr>().is_err() {
+                b = b.resolve(&host, addr);
+            }
+        }
+        if let Some(ca) = t.ca_file {
+            let pem = std::fs::read(ca)
+                .with_context(|| format!("{kind} {name:?}: reading ca_file {}", ca.display()))?;
+            let certs = reqwest::Certificate::from_pem_bundle(&pem)
+                .with_context(|| format!("{kind} {name:?}: ca_file {} is not PEM", ca.display()))?;
+            anyhow::ensure!(
+                !certs.is_empty(),
+                "{kind} {name:?}: ca_file {} holds no certificate",
+                ca.display()
+            );
+            for cert in certs {
+                b = b.add_root_certificate(cert);
+            }
+        }
+        if let (Some(cert), Some(key)) = (t.client_cert, t.client_key) {
+            let mut pem = std::fs::read(cert).with_context(|| {
+                format!("{kind} {name:?}: reading client_cert {}", cert.display())
+            })?;
+            pem.push(b'\n');
+            pem.extend(std::fs::read(key).with_context(|| {
+                format!("{kind} {name:?}: reading client_key {}", key.display())
+            })?);
+            let identity = reqwest::Identity::from_pem(&pem).with_context(|| {
+                format!(
+                    "{kind} {name:?}: client_cert + client_key are not a PEM certificate and key"
+                )
+            })?;
+            b = b.identity(identity);
+        }
+        let mut headers = reqwest::header::HeaderMap::new();
+        for (k, v) in t.headers {
+            let hn = reqwest::header::HeaderName::from_bytes(k.as_bytes())
+                .with_context(|| format!("{kind} {name:?}: header name {k:?}"))?;
+            let hv = reqwest::header::HeaderValue::from_str(v)
+                .with_context(|| format!("{kind} {name:?}: the value of header {k:?}"))?;
+            headers.insert(hn, hv);
+        }
+        b.default_headers(headers)
+            .build()
+            .with_context(|| format!("{kind} {name:?}: building its HTTP client"))
+    }
 }
 
 #[cfg(test)]
@@ -605,7 +780,7 @@ mod tests {
             .ingest_batch(spans(&records, "run-1"), &[])
             .await
             .unwrap();
-        let rows = report(&store, 0).await.unwrap();
+        let rows = report(&store, 0, u64::MAX).await.unwrap();
         assert_eq!(rows.len(), 2, "{rows:#?}");
         let gpu = rows.iter().find(|r| r.host == "gpu-box").unwrap();
         assert_eq!(
@@ -623,8 +798,12 @@ mod tests {
             (1, 1, "-")
         );
         assert!(
-            report(&store, 10_000).await.unwrap().is_empty(),
+            report(&store, 10_000, u64::MAX).await.unwrap().is_empty(),
             "the window applies"
         );
+        // ... at both ends: a call stamped after the window's end is not in it.
+        let early = report(&store, 0, 4_999).await.unwrap();
+        let gpu = early.iter().find(|r| r.host == "gpu-box").unwrap();
+        assert_eq!((gpu.calls, gpu.last_unix_nano), (1, 1_000), "{early:#?}");
     }
 }

@@ -192,6 +192,11 @@ pub fn normalize_logs(req: &ExportLogsServiceRequest, policy: LogsPolicy) -> Log
             .resource
             .as_ref()
             .and_then(|r| attr_str(&r.attributes, "service.name"));
+        let kept = resource_logs
+            .resource
+            .as_ref()
+            .map(|r| crate::normalize::resource_attributes_kept(&r.attributes))
+            .unwrap_or_default();
         for scope_logs in &resource_logs.scope_logs {
             let (scope_name, scope_version) = match &scope_logs.scope {
                 Some(s) => (non_empty(&s.name), non_empty(&s.version)),
@@ -232,6 +237,7 @@ pub fn normalize_logs(req: &ExportLogsServiceRequest, policy: LogsPolicy) -> Log
                 }
                 match map_dialect(&ctx, rec, name.as_deref(), &mut state) {
                     Mapping::Span(mut span) => {
+                        crate::normalize::keep_resource_attributes(&mut span, &kept);
                         crate::price::apply(&prices, &mut span);
                         batch.spans.push(*span);
                         batch.note(Outcome::Span);
@@ -239,6 +245,7 @@ pub fn normalize_logs(req: &ExportLogsServiceRequest, policy: LogsPolicy) -> Log
                     Mapping::Folded => batch.note(Outcome::Folded),
                     Mapping::NotMine if policy == LogsPolicy::All => {
                         let mut span = generic_span(&ctx, rec, name.as_deref());
+                        crate::normalize::keep_resource_attributes(&mut span, &kept);
                         crate::price::apply(&prices, &mut span);
                         batch.spans.push(span);
                         batch.note(Outcome::Span);
@@ -616,6 +623,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_generic_log_span_keeps_its_resource_s_version_but_not_over_its_own() {
+        let mut req = request(
+            "app.logger",
+            "app",
+            vec![
+                record(vec![]),
+                record(vec![kv_str("service.version", "own")]),
+            ],
+        );
+        req.resource_logs[0]
+            .resource
+            .as_mut()
+            .unwrap()
+            .attributes
+            .push(kv_str("service.version", "3.1.0"));
+        // Two records at the same time and body are one span; tell them apart.
+        req.resource_logs[0].scope_logs[0].log_records[1].observed_time_unix_nano = 7;
+        let b = normalize_logs(&req, LogsPolicy::All);
+        let versions: Vec<_> = b
+            .spans
+            .iter()
+            .map(|s| s.raw_attributes["service.version"].clone())
+            .collect();
+        assert_eq!(
+            versions,
+            vec![serde_json::json!("3.1.0"), serde_json::json!("own")]
+        );
+    }
+
+    #[test]
     fn event_name_prefers_the_attribute_then_the_field_then_a_string_body() {
         let mut r = record(vec![]);
         r.body = Some(AnyValue {
@@ -698,6 +735,10 @@ pub(crate) mod tests {
         let b = normalize_logs(&req, LogsPolicy::All);
         assert_eq!(b.spans.len(), 1);
         let s = &b.spans[0];
+        assert!(
+            !s.raw_attributes.contains_key("service.version"),
+            "a resource with no version adds none"
+        );
         assert_eq!(s.name, "user logged in", "a string body names the span");
         assert_eq!(s.start_unix_nano, s.end_unix_nano, "zero duration");
         assert_eq!(s.trace_id, hex::encode([1u8; 16]), "the record's own trace");

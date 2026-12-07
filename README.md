@@ -8,7 +8,23 @@ JSONL dataset, get scores keyed to the exact span. No database, no Python runtim
 no container required — a single static musl binary that runs on your laptop or
 inside a locked-down CI runner.
 
-> **Status: v0.5.1.** `evald serve` runs an OTLP/HTTP receiver on
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/lucheeseng827/evald?sort=semver)](https://github.com/lucheeseng827/evald/releases)
+[![crates.io](https://img.shields.io/crates/v/evald)](https://crates.io/crates/evald)
+[![Docker pulls](https://img.shields.io/docker/pulls/mancube/evald)](https://hub.docker.com/r/mancube/evald)
+[![Image size](https://img.shields.io/docker/image-size/mancube/evald?sort=semver&label=image)](https://hub.docker.com/r/mancube/evald)
+[![Platforms](https://img.shields.io/badge/platform-linux%2Famd64%20%7C%20arm64-informational)](https://hub.docker.com/r/mancube/evald)
+
+**Status: released.** The current release is **0.6.0**. Each tagged release publishes:
+- static binaries for Linux (musl, `x86_64` and `aarch64`), macOS (`x86_64` and `aarch64`) and
+  Windows (`x86_64`), with a signed `SHA256SUMS`, an SPDX SBOM and an air-gap bundle, on the
+  [GitHub release](https://github.com/lucheeseng827/evald/releases);
+- multi-arch images (`linux/amd64`, `linux/arm64`): `mancube/evald`, and the console on its
+  own, `mancube/evald-console`;
+- the `evald` crate on crates.io;
+- a Homebrew formula (`brew tap lucheeseng827/evald https://github.com/lucheeseng827/evald`).
+
+> `evald serve` runs an OTLP/HTTP receiver on
 > `:4318` that accepts `POST /v1/traces` in **both** protobuf (gzip-aware) and
 > **OTLP-JSON**, **normalizes** each span into one model unifying the OpenInference and
 > `gen_ai.*` conventions, and **durably stores** it through a real two-tier engine: a
@@ -41,25 +57,25 @@ inside a locked-down CI runner.
 > works air-gapped) served at `/`. See [`PLAN.md`](./PLAN.md) §4 and the
 > [Architecture](#architecture) diagrams. Last updated 2026-09-24.
 
-## The console
+## See it in action
 
 The embedded console (served at `/`, bundled into the binary) — one edition-aware SPA:
 the OSS node shows the **Local node · OSS** surfaces below; an EE fleet node lights up an
 extra **Fleet · EE** group. Screenshots are the OSS build against live data (real
 Anthropic + demo traces).
 
-![evald console — Overview: live spans / traces / scores KPIs, ingest pipeline, eval scores by evaluator](./docs/assets/console-overview.png)
+| Overview — live spans, traces and scores, the ingest pipeline, eval scores by evaluator | Traces — trace list → span tree → span detail, with real `gen_ai.*` attributes and token usage |
+|---|---|
+| [![evald console overview](./docs/assets/console-overview.png)](./docs/assets/console-overview.png) | [![evald console traces](./docs/assets/console-traces.png)](./docs/assets/console-traces.png) |
 
-<table>
-<tr>
-<td width="50%"><a href="./docs/assets/console-traces.png"><img src="./docs/assets/console-traces.png" alt="Traces — trace list → span tree → span detail with real gen_ai attributes and token counts"></a><br><b>Traces</b> — trace list → span tree → span detail (real <code>gen_ai.*</code> attributes + token usage).</td>
-<td width="50%"><a href="./docs/assets/console-cost.png"><img src="./docs/assets/console-cost.png" alt="Cost — token + spend attribution grouped by model"></a><br><b>Cost</b> — token + spend attribution, grouped by model / provider / service / user.</td>
-</tr>
-<tr>
-<td width="50%"><a href="./docs/assets/console-sql.png"><img src="./docs/assets/console-sql.png" alt="SQL console — read-only DataFusion over the spans ∪ scores tables"></a><br><b>SQL console</b> — read-only DataFusion over the <code>spans</code> ∪ <code>scores</code> tables.</td>
-<td width="50%"><i>Evals</i>, <i>Scores</i>, and account <i>Settings</i> round out the OSS group; <b>Tenants · Members · Billing · Audit · Fleet · Judge keys</b> appear on an EE fleet node. See <a href="./docs/INSTRUMENTATION.md">docs/INSTRUMENTATION.md</a> to point your own app at it.</td>
-</tr>
-</table>
+| Cost — token and spend attribution, grouped by model / provider / service / user | SQL console — read-only DataFusion over the `spans` ∪ `scores` tables |
+|---|---|
+| [![evald console cost](./docs/assets/console-cost.png)](./docs/assets/console-cost.png) | [![evald SQL console](./docs/assets/console-sql.png)](./docs/assets/console-sql.png) |
+
+*Evals*, *Scores*, *Review* (label a queue by hand, keyboard first, for `eval calibrate`) and
+account *Settings* round out the OSS group; **Tenants · Members · Billing · Audit · Fleet · Judge
+keys** appear on an EE fleet node. See [docs/INSTRUMENTATION.md](./docs/INSTRUMENTATION.md) to
+point your own app at it.
 
 ## What it is
 
@@ -106,7 +122,7 @@ docker run -d -p 127.0.0.1:4318:4318 -p 127.0.0.1:4317:4317 -v evald-data:/data 
 ```
 
 - **Windows:** `evald-x86_64-pc-windows-msvc.zip` from the [releases](https://github.com/lucheeseng827/evald/releases).
-- **A pinned version:** `… | sh -s -- --version v0.5.1`, or `--dir /usr/local/bin` for another location.
+- **A pinned version:** `… | sh -s -- --version v0.6.0`, or `--dir /usr/local/bin` for another location.
 - **Air-gapped or behind a mirror:** copy a release's files (`evald-<target>.tar.gz`, `SHA256SUMS`,
   `SHA256SUMS.sig`, `SHA256SUMS.pem`) to an internal store, then
   `EVALD_DOWNLOAD_BASE=<directory or URL> sh install.sh`.
@@ -149,13 +165,20 @@ the Claude Agent SDK.
 ### Let the agent ask evald
 
 ```bash
-claude mcp add --transport http evald http://127.0.0.1:4318/mcp
+evald connect --mcp claude-code     # or codex, gemini-cli, cursor
 ```
+
+This registers evald's MCP server with the tool and installs four short skills: curating a
+dataset, writing an evaluator, reading a comparison and calibrating a judge
+([`docs/CONFIG.md`](./docs/CONFIG.md#evald-connect---mcp-tool)).
 
 `evald serve` is also an MCP server: the agent can query your own traces, sessions, costs and
 eval runs ("which session cost the most today?", "why did run B regress?"). Read-only unless
-`serve --mcp-allow-writes`; the answers come from the local store and stay on the machine
-([`docs/API.md`](./docs/API.md#post-mcp)).
+you grant write scopes, one per tool: `serve --mcp-allow-writes=datasets,scores,monitors,evals`
+lets it curate a dataset, label, backtest a monitor and run an eval, and every write it makes or
+is refused is audited. The answers come from the local store and stay on the machine; `run_eval`
+calls a judge only with the `judge-calls` scope
+([`docs/API.md`](./docs/API.md#write-tools-and-their-scopes)).
 
 ## Getting started
 
@@ -212,7 +235,8 @@ evald judge probe --base-url http://localhost:11434/v1 --model qwen2.5:7b
 #   evald beside Ollama or vLLM in one command: ops/stacks/. One node on Kubernetes: ops/helm/evald.
 
 # 5c. calibrate a judge against your own human labels — measure trust (✅ today, OFFLINE, no key)
-evald eval calibrate --judge judge_g_eval --data-dir /tmp/evald
+evald review --reviewer you --rubric correct=pass --sample 50 --data-dir /tmp/evald  # label by hand
+evald eval calibrate --judge judge_g_eval --human correct --data-dir /tmp/evald
 #   pairs each judge score with the HUMAN annotation on the same span (span_id IS the join key)
 #   and reports bias (judge−human), MAE/RMSE, Pearson, a confidence interval on the bias, and the
 #   bias-correcting affine map  human ≈ intercept + slope·judge.  --fail-on-divergence makes it a
@@ -225,7 +249,7 @@ evald query "SELECT s.model, AVG(sc.num_value) FROM spans s \
 #   the OTel-native join — span_id IS the key — in one line, no ETL.
 
 # 7. attribute token spend                                                    (✅ today)
-evald cost --by model        # spans · tokens · cost_usd per model (also: user|session|service|provider)
+evald cost --by model        # spans · tokens · cost_usd per model (also: user|session|service|provider|version|prompt_version|attr:<key>)
 #   untagged spans are surfaced as (untagged) so partial tagging is visible. cost_usd is the
 #   span's own `llm.cost.*` if it had one, else evald prices it from the model + token counts
 #   (a built-in price table; `--price-table` adds/overrides models). A model with no price shows
@@ -264,7 +288,7 @@ curl -s localhost:4318/v1/sessions                       # the three sessions, r
 # kill -9 the server and start it again: everything is still there (fsynced before each ACK).
 ```
 
-**Gate CI on it:** `uses: lucheeseng827/evald@v0.5.1` with `config: evals/eval.yaml` installs a pinned
+**Gate CI on it:** `uses: lucheeseng827/evald@v0.6.0` with `config: evals/eval.yaml` installs a pinned
 evald, runs the eval, writes the JUnit report and the job summary, and fails the job when the gate
 does ([`docs/CONFIG.md` § The GitHub Action](./docs/CONFIG.md#the-github-action)).
 
@@ -470,6 +494,9 @@ crate stack, and the data model.
 - [`docs/OPERATIONS.md`](./docs/OPERATIONS.md) — ops runbook: the `--data-dir` state +
   crash-recovery semantics, backup/restore, upgrade, monitoring, symptom-first
   troubleshooting, security posture. *(public)*
+- [`docs/MONITORS.md`](./docs/MONITORS.md) — alerts without Prometheus: SQL rules with a
+  threshold, a backtest over stored history (`evald monitor test`), and a signed
+  Alertmanager-format webhook that fires once per breach. *(public)*
 
 ## License
 

@@ -119,6 +119,8 @@ fn judge(name: &str, endpoint: &str) -> JudgeSpec {
         model: "judge-model".into(),
         criteria: None,
         pass_threshold: 0.5,
+        rubric: Vec::new(),
+        categories: Vec::new(),
     }
 }
 
@@ -126,6 +128,8 @@ fn items() -> Vec<DatasetItem> {
     ["fine", "also fine"]
         .iter()
         .map(|o| DatasetItem {
+            session_id: None,
+            trajectory: None,
             id: None,
             input: None,
             output: (*o).into(),
@@ -176,6 +180,7 @@ async fn each_endpoint_gets_its_own_path_auth_and_headers() {
         &BTreeMap::new(),
         &mut scores,
         false,
+        evald::judge::Calls::Live,
     )
     .await
     .unwrap();
@@ -219,6 +224,7 @@ async fn each_endpoint_gets_its_own_path_auth_and_headers() {
         &BTreeMap::new(),
         &mut scores,
         false,
+        evald::judge::Calls::Live,
     )
     .await
     .unwrap();
@@ -466,6 +472,7 @@ async fn judge_against(p: Picky, retries: u32) -> anyhow::Result<evald::judge::J
         &BTreeMap::new(),
         &mut scores,
         false,
+        evald::judge::Calls::Live,
     )
     .await
 }
@@ -539,6 +546,7 @@ async fn a_refusal_is_remembered_for_its_model_not_the_whole_endpoint() {
         &BTreeMap::new(),
         &mut scores,
         false,
+        evald::judge::Calls::Live,
     )
     .await
     .unwrap();
@@ -652,6 +660,8 @@ async fn a_failure_with_calls_in_flight_starts_no_more_and_records_those() {
     ]
     .iter()
     .map(|o| DatasetItem {
+        session_id: None,
+        trajectory: None,
         id: None,
         input: None,
         output: (*o).into(),
@@ -674,6 +684,7 @@ async fn a_failure_with_calls_in_flight_starts_no_more_and_records_those() {
         &BTreeMap::new(),
         &mut scores,
         false,
+        evald::judge::Calls::Live,
     )
     .await
     .unwrap_err();
@@ -739,6 +750,7 @@ async fn a_redirect_is_not_followed_with_the_key() {
         &BTreeMap::new(),
         &mut scores,
         false,
+        evald::judge::Calls::Live,
     )
     .await
     .unwrap_err();
@@ -1250,4 +1262,250 @@ async fn an_ollama_digest_is_the_judge_identity_and_a_repull_is_named() {
         stdout.contains("qwen2.5:7b is listed (digest bbbbbbbbbbbb, Q4_K_M, 7.6B)"),
         "{stdout}"
     );
+}
+
+/// A judge server that keeps every chat request body it was sent.
+async fn serve_recording(bodies: Arc<Mutex<Vec<serde_json::Value>>>) -> String {
+    let app = Router::new()
+        .route(
+            "/v1/models",
+            get(|| async { Json(serde_json::json!({"data": [{"id": "judge-model"}]})) }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(
+                |State(bodies): State<Arc<Mutex<Vec<serde_json::Value>>>>,
+                 Json(body): Json<serde_json::Value>| async move {
+                    bodies.lock().unwrap().push(body.clone());
+                    Json(serde_json::json!({
+                        "model": body["model"],
+                        "choices": [{"message": {"content":
+                            "{\"score\": 0.3, \"reasoning\": \"the refund failed\"}"}}],
+                        "usage": {"prompt_tokens": 90, "completion_tokens": 8}
+                    }))
+                },
+            ),
+        )
+        .with_state(bodies);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+/// OTLP-JSON, one request per span, of agent session `s1`: asked to refund order 42, it looks
+/// the order up, its refund call fails, and it answers "Your refund is done."
+fn refund_session() -> Vec<String> {
+    let attr = |k: &str, v: &str| {
+        format!(
+            r#"{{"key":"{k}","value":{{"stringValue":{}}}}}"#,
+            serde_json::Value::String(v.into())
+        )
+    };
+    let span = |seq: u64, attrs: Vec<String>, error: bool| {
+        format!(
+            r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{:032x}","spanId":"{seq:016x}","name":"s","kind":1,"startTimeUnixNano":"{}","endTimeUnixNano":"{}","attributes":[{}]{}}}]}}]}}]}}"#,
+            7u64,
+            1_700_000_000_000_000_000u64 + seq * 1_000_000_000,
+            1_700_000_000_000_000_000u64 + seq * 1_000_000_000 + 1,
+            attrs.join(","),
+            if error { r#","status":{"code":2}"# } else { "" },
+        )
+    };
+    let session = |kind: &str| {
+        vec![
+            attr("openinference.span.kind", kind),
+            attr("session.id", "s1"),
+        ]
+    };
+    let llm = |input: &str, output: &str| {
+        let mut a = session("LLM");
+        a.extend([attr("input.value", input), attr("output.value", output)]);
+        a
+    };
+    let tool = |name: &str| {
+        let mut a = session("TOOL");
+        a.extend([
+            attr("tool.name", name),
+            attr("gen_ai.tool.call.arguments", r#"{"id":42}"#),
+        ]);
+        a
+    };
+    vec![
+        span(1, llm("Refund order 42", "Looking it up."), false),
+        span(2, tool("lookup_order"), false),
+        span(3, tool("refund"), true),
+        span(4, llm("tool results", "Your refund is done."), false),
+    ]
+}
+
+/// The user message of a recorded judge request.
+fn user_message(body: &serde_json::Value) -> String {
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "user")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// What a goal_completion judge is shown of [`refund_session`].
+fn assert_refund_session_prompt(user: &str) {
+    assert!(user.starts_with("GOAL:\nRefund order 42\n"), "{user}");
+    assert!(
+        user.contains("1. lookup_order({\"id\":42})\n2. refund({\"id\":42}) -> FAILED\n"),
+        "{user}"
+    );
+    assert!(
+        user.ends_with("FINAL ANSWER:\nYour refund is done."),
+        "{user}"
+    );
+}
+
+/// A stored agent session judged on what it did: the judge gets the session's goal, its tool
+/// calls and its final answer, and the score lands on the session.
+#[tokio::test]
+async fn a_goal_completion_judge_reads_the_stored_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("store");
+    std::fs::create_dir_all(&data).unwrap();
+    {
+        let mut server = common::Server::start(
+            env!("CARGO_BIN_EXE_evald"),
+            &data,
+            dir.path().join("serve.log"),
+            1_000_000,
+            3600,
+        )
+        .unwrap();
+        for body in refund_session() {
+            assert_eq!(common::post_span(server.port, &body), Some(200));
+        }
+        server.kill9();
+    }
+
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let base = serve_recording(bodies.clone()).await;
+    std::fs::write(
+        dir.path().join("sessions.jsonl"),
+        "{\"session_id\":\"s1\"}\n",
+    )
+    .unwrap();
+    // Only a judge reads the trajectory here: no trajectory evaluator asks for it.
+    let cfg = dir.path().join("agent.yaml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "dataset: ./sessions.jsonl\nendpoints:\n  - name: box\n    api: openai-chat\n    \
+             base_url: {base}\njudges:\n  - rail: goal_completion\n    endpoint: box\n    \
+             model: judge-model\n"
+        ),
+    )
+    .unwrap();
+    let (c, d) = (cfg.clone(), data.clone());
+    let out = tokio::task::spawn_blocking(move || eval_run(c, d))
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "advisory: no threshold, no gate\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let sent = bodies.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1, "one session, one call");
+    assert_refund_session_prompt(&user_message(&sent[0]));
+
+    let rows = query(
+        &data,
+        "SELECT target_type, target_id, num_value, comment FROM scores \
+         WHERE name = 'judge_goal_completion' AND target_type <> 'run'",
+    )
+    .await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["target_type"], "session");
+    assert_eq!(rows[0]["target_id"], "s1");
+    assert_eq!(rows[0]["num_value"], 0.3);
+    assert_eq!(rows[0]["comment"], "the refund failed");
+}
+
+/// `serve --online-eval` with `sample: session`: the live session is judged once it goes quiet,
+/// on the same goal, steps and final answer `eval run` shows the judge, with the score on the
+/// session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serve_judges_a_live_session_once_it_goes_idle() {
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let base = serve_recording(bodies.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("online.yaml");
+    std::fs::write(
+        &spec,
+        format!(
+            "endpoints:\n  - name: box\n    api: openai-chat\n    base_url: {base}\njudges:\n  \
+             - rail: goal_completion\n    endpoint: box\n    model: judge-model\nsample: session\n\
+             idle_secs: 1\nsample_rate: 1\ndaily_token_cap: 100000\n"
+        ),
+    )
+    .unwrap();
+    let (data, log) = (dir.path().join("data"), dir.path().join("serve.log"));
+    let spec = spec.to_str().unwrap().to_string();
+    let server = tokio::task::spawn_blocking(move || {
+        common::Server::start_with(
+            env!("CARGO_BIN_EXE_evald"),
+            &data,
+            log,
+            1000,
+            1,
+            &["--online-eval", &spec],
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap_or_else(|e| panic!("{e}"));
+    let port = server.port;
+
+    for body in refund_session() {
+        let (code, _) = http(port, "POST", "/v1/traces", body).await;
+        assert_eq!(code, 200);
+    }
+    let scored = "evald_online_eval_judged_total{outcome=\"scored\"} 1";
+    let mut metrics = String::new();
+    for _ in 0..300 {
+        metrics = http(port, "GET", "/metrics", String::new()).await.1;
+        if metrics.contains(scored) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        metrics.contains(scored),
+        "{metrics}\n{}",
+        server.stderr_tail()
+    );
+    assert!(
+        metrics.contains("evald_online_eval_open_sessions 0"),
+        "{metrics}"
+    );
+
+    let sent = bodies.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1, "one session, one call");
+    assert_refund_session_prompt(&user_message(&sent[0]));
+
+    let (code, body) = http(
+        port,
+        "POST",
+        "/v1/sql",
+        r#"{"sql":"SELECT target_type, target_id, num_value FROM scores WHERE config_id = 'online'"}"#.into(),
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let rows = v["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{body}");
+    assert_eq!(rows[0]["target_type"], "session");
+    assert_eq!(rows[0]["target_id"], "s1");
+    assert_eq!(rows[0]["num_value"], 0.3);
 }

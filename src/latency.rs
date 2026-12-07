@@ -15,6 +15,16 @@
 //! Read from span attributes **only** and reported as `unknown` when a span carries none;
 //! never estimated. [`TTFT_ATTRS`] lists the attribute names read, each checked against the
 //! emitting project's source. Nothing new is stored (`raw_attributes` already holds them).
+//!
+//! ## The server's state beside each minute (`--server-state`)
+//!
+//! With the metrics store (on-disk format 2) fed by a Collector that scrapes the inference
+//! servers and the GPUs' exporter, each minute's calls are put beside what the servers and GPUs
+//! reported in that minute: KV-cache use, requests running and waiting, and GPU busy
+//! ([`server_state_rows`]). The slowest minutes come first, so a p95 that spiked at 14:00 sits
+//! beside the full KV cache that explains it. The metric names read are
+//! [`KV_CACHE_METRICS`], [`RUNNING_METRICS`], [`WAITING_METRICS`], [`GPU_ENGINE_METRICS`] and
+//! [`GPU_UTIL_METRICS`].
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -83,6 +93,24 @@ pub(crate) const LLM_PREDICATE: &str = "(upper(oi_kind) = 'LLM' \
               OR strpos(raw_attributes_json, '\"gen_ai.response.') > 0 \
               OR strpos(raw_attributes_json, '\"gen_ai.usage.') > 0)))";
 
+/// Which span `evald latency` times for a call, where a source puts the model's time on another
+/// span than the one carrying the call's usage. `model` marks a span whose duration is the
+/// model's: it is timed although its usage is set aside. `turn` marks the call's span when its
+/// duration holds more than the model (OpenCode's attempt also runs the turn's tools): it stays
+/// the priced call, but is not timed. `evald cost` and sessions do not read it.
+pub const TIMING_KEY: &str = "evald.timing";
+pub const TIMING_MODEL: &str = "model";
+pub const TIMING_TURN: &str = "turn";
+
+/// The spans `evald latency` times: [`LLM_PREDICATE`]'s, as [`TIMING_KEY`] adjusts them.
+pub(crate) fn timed_predicate() -> String {
+    format!(
+        "((({LLM_PREDICATE}) \
+           AND strpos(raw_attributes_json, '\"{TIMING_KEY}\":\"{TIMING_TURN}\"') = 0) \
+          OR strpos(raw_attributes_json, '\"{TIMING_KEY}\":\"{TIMING_MODEL}\"') > 0)"
+    )
+}
+
 /// Most spans carrying one TTFT attribute the report will hold in memory (each row is a few
 /// short strings). Past it the report errors instead of silently computing percentiles over
 /// a truncated set.
@@ -148,12 +176,13 @@ pub struct LatencyRow {
 /// smallest duration whose rank is at least `ceil(p * n)`.
 fn percentile_sql(dimension: Dimension) -> String {
     let col = dimension.column();
+    let timed = timed_predicate();
     format!(
         "WITH d AS (SELECT {col} AS g, \
                 CASE WHEN end_unix_nano >= start_unix_nano \
                      THEN end_unix_nano - start_unix_nano ELSE 0 END AS dur, \
                 status_code \
-              FROM spans WHERE {LLM_PREDICATE}), \
+              FROM spans WHERE {timed}), \
          r AS (SELECT g, dur, status_code, \
                 ROW_NUMBER() OVER (PARTITION BY g ORDER BY dur) AS rn, \
                 COUNT(*) OVER (PARTITION BY g) AS n FROM d) \
@@ -229,6 +258,7 @@ pub async fn latency_rows(
     let col = dimension.column();
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut ttft: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    let timed = timed_predicate();
     for (key, to_seconds) in TTFT_ATTRS {
         let re = key.replace('.', "\\.");
         // The same shape the extraction needs. `regexp_replace` returns its INPUT unchanged when
@@ -242,7 +272,7 @@ pub async fn latency_rows(
                     regexp_replace(raw_attributes_json, \
                       '(?s)^.*\"{re}\"\\s*:\\s*\"?(-?[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)\"?.*$', \
                       '$1') AS v \
-             FROM spans WHERE {LLM_PREDICATE} AND strpos(raw_attributes_json, '\"{key}\"') > 0 \
+             FROM spans WHERE {timed} AND strpos(raw_attributes_json, '\"{key}\"') > 0 \
                AND regexp_like(raw_attributes_json, '(?s)\"{re}\"{number}')"
         );
         let found = crate::sql::query(store, &sql, TTFT_ROW_CAP).await?;
@@ -291,6 +321,30 @@ pub struct ServerRow {
     pub phases: Vec<(&'static str, Option<f64>, Option<f64>)>,
     pub outside_p50_ms: Option<f64>,
     pub outside_p95_ms: Option<f64>,
+}
+
+impl ServerRow {
+    /// `evald latency --json`'s shape: each phase by name, with its p50 and p95.
+    pub fn to_json(&self) -> serde_json::Value {
+        let phases: serde_json::Map<String, serde_json::Value> = self
+            .phases
+            .iter()
+            .map(|(name, p50, p95)| {
+                (
+                    (*name).to_string(),
+                    serde_json::json!({ "p50_ms": p50, "p95_ms": p95 }),
+                )
+            })
+            .collect();
+        serde_json::json!({
+            "model": self.model,
+            "calls": self.calls,
+            "parented": self.parented,
+            "phases": phases,
+            "outside_p50_ms": self.outside_p50_ms,
+            "outside_p95_ms": self.outside_p95_ms,
+        })
+    }
 }
 
 /// Most vLLM request spans the breakdown reads (only numbers cross into this process).
@@ -410,11 +464,237 @@ note: `client - server` is the app's own span of the call minus vLLM's end-to-en
     );
 }
 
+/// KV-cache use, as a fraction of the cache (vLLM's name says `perc`; its value is 0 to 1).
+pub const KV_CACHE_METRICS: &[&str] = &["vllm:kv_cache_usage_perc"];
+/// Requests the server is working on: vLLM, TGI (its batch), llama.cpp.
+pub const RUNNING_METRICS: &[&str] = &[
+    "vllm:num_requests_running",
+    "tgi_batch_current_size",
+    "llamacpp:requests_processing",
+];
+/// Requests waiting for a slot: vLLM, TGI, llama.cpp.
+pub const WAITING_METRICS: &[&str] = &[
+    "vllm:num_requests_waiting",
+    "tgi_queue_size",
+    "llamacpp:requests_deferred",
+];
+/// The share of time a GPU's graphics engine was busy (DCGM's profiling fields, a ratio): the
+/// dcgm-exporter 4.9 name, then the older one.
+pub const GPU_ENGINE_METRICS: &[&str] = &[
+    "DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO",
+    "DCGM_FI_PROF_GR_ENGINE_ACTIVE",
+];
+/// DCGM's coarser GPU utilisation, read when no profiling field is there: `…_RATIO` (4.9, a
+/// ratio), then `DCGM_FI_DEV_GPU_UTIL` (before 4.9, a percentage).
+pub const GPU_UTIL_METRICS: &[&str] = &["DCGM_FI_DEV_GPU_UTIL_RATIO", "DCGM_FI_DEV_GPU_UTIL"];
+
+/// One minute of one model's calls, beside the servers' and GPUs' state in that minute. Each
+/// state column is the peak in the minute: the busiest server reporting the model (else, when
+/// none does in that minute, any server that labels no model, as TGI and llama.cpp do not), and
+/// the busiest GPU ([`gpu_busy_sql`]).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct StateRow {
+    /// The minute's start, unix seconds.
+    pub minute_unix: i64,
+    pub model: String,
+    pub calls: u64,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    /// KV-cache use, 0 to 1.
+    pub kv_cache_max: Option<f64>,
+    pub running_max: Option<f64>,
+    pub waiting_max: Option<f64>,
+    /// GPU busy, 0 to 1.
+    pub gpu_busy_max: Option<f64>,
+}
+
+fn sql_names(names: &[&str]) -> String {
+    names
+        .iter()
+        .map(|n| format!("'{}'", n.replace('\'', "''")))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Each GPU's busy share in each minute since `cutoff_s`, as a fraction: one row per minute and
+/// GPU (`minute_unix`, `resource`, `host`, `gpu`, `busy`). A GPU's is its graphics engine's
+/// ([`GPU_ENGINE_METRICS`]) where it reports one, else its coarser utilisation
+/// ([`GPU_UTIL_METRICS`]), so a node whose exporters differ still counts every GPU. `stat` is the
+/// gauge column read: `gauge_max` for the minute's peak, `gauge_last` for a sample of it.
+pub(crate) fn gpu_busy_sql(stat: &str, cutoff_s: i64) -> String {
+    let engine = sql_names(GPU_ENGINE_METRICS);
+    let (util_ratio, util_percent) = (GPU_UTIL_METRICS[0], GPU_UTIL_METRICS[1]);
+    format!(
+        "SELECT minute_unix, resource, host, gpu, \
+                COALESCE(MAX(CASE WHEN name IN ({engine}) THEN {stat} END), \
+                         MAX(CASE WHEN name = '{util_ratio}' THEN {stat} \
+                                  WHEN name = '{util_percent}' THEN {stat} / 100.0 END)) AS busy \
+         FROM metrics \
+         WHERE minute_unix >= {cutoff_s} \
+           AND name IN ({engine}, '{util_ratio}', '{util_percent}') \
+         GROUP BY minute_unix, resource, host, gpu"
+    )
+}
+
+/// The query behind [`server_state_rows`]: each minute's LLM calls since `cutoff_ns` by model,
+/// with nearest-rank p50 and p95, beside the peak of each server-state metric in that minute.
+pub fn server_state_sql(cutoff_ns: u64) -> String {
+    let timed = timed_predicate();
+    let cutoff_s = (cutoff_ns / 1_000_000_000) as i64 / 60 * 60;
+    let (kv, running, waiting) = (
+        sql_names(KV_CACHE_METRICS),
+        sql_names(RUNNING_METRICS),
+        sql_names(WAITING_METRICS),
+    );
+    let per_gpu = gpu_busy_sql("gauge_max", cutoff_s);
+    format!(
+        "WITH calls AS ( \
+           SELECT CAST(start_unix_nano / 60000000000 AS BIGINT) * 60 AS minute_unix, \
+                  CASE WHEN model IS NULL THEN '(untagged)' ELSE model END AS model, \
+                  CASE WHEN end_unix_nano >= start_unix_nano \
+                       THEN end_unix_nano - start_unix_nano ELSE 0 END AS dur \
+           FROM spans WHERE {timed} AND start_unix_nano >= {cutoff_ns}), \
+         ranked AS ( \
+           SELECT minute_unix, model, dur, \
+                  ROW_NUMBER() OVER (PARTITION BY minute_unix, model ORDER BY dur) AS rn, \
+                  COUNT(*) OVER (PARTITION BY minute_unix, model) AS n \
+           FROM calls), \
+         lat AS ( \
+           SELECT minute_unix, model, MAX(n) AS calls, \
+                  MIN(CASE WHEN rn >= CEIL(0.50 * n) THEN dur END) AS p50_ns, \
+                  MIN(CASE WHEN rn >= CEIL(0.95 * n) THEN dur END) AS p95_ns \
+           FROM ranked GROUP BY minute_unix, model), \
+         srv AS ( \
+           SELECT minute_unix, model, \
+                  MAX(CASE WHEN name IN ({kv}) THEN gauge_max END) AS kv_cache, \
+                  MAX(CASE WHEN name IN ({running}) THEN gauge_max END) AS running, \
+                  MAX(CASE WHEN name IN ({waiting}) THEN gauge_max END) AS waiting \
+           FROM metrics \
+           WHERE minute_unix >= {cutoff_s} AND name IN ({kv}, {running}, {waiting}) \
+           GROUP BY minute_unix, model), \
+         gpu AS (SELECT minute_unix, MAX(busy) AS busy FROM ({per_gpu}) GROUP BY minute_unix) \
+         SELECT lat.minute_unix, lat.model, lat.calls, lat.p50_ns, lat.p95_ns, \
+                CASE WHEN m.minute_unix IS NULL THEN u.kv_cache ELSE m.kv_cache END \
+                  AS kv_cache_max, \
+                CASE WHEN m.minute_unix IS NULL THEN u.running ELSE m.running END \
+                  AS running_max, \
+                CASE WHEN m.minute_unix IS NULL THEN u.waiting ELSE m.waiting END \
+                  AS waiting_max, \
+                g.busy AS gpu_busy_max \
+         FROM lat \
+         LEFT JOIN srv m ON m.minute_unix = lat.minute_unix AND m.model = lat.model \
+         LEFT JOIN srv u ON u.minute_unix = lat.minute_unix AND u.model IS NULL \
+         LEFT JOIN gpu g ON g.minute_unix = lat.minute_unix \
+         ORDER BY lat.p95_ns DESC, lat.minute_unix DESC, lat.model"
+    )
+}
+
+/// Each minute's calls since `cutoff_ns` by model, slowest p95 first, beside the servers' and
+/// GPUs' state in that minute; at most `limit`. A store with no metrics (format 1, or no
+/// Collector sending them) has the calls with every state column empty.
+pub async fn server_state_rows(
+    store: &Store,
+    cutoff_ns: u64,
+    limit: usize,
+) -> anyhow::Result<Vec<StateRow>> {
+    let found = crate::sql::query(store, &server_state_sql(cutoff_ns), limit).await?;
+    Ok(found
+        .rows
+        .iter()
+        .map(|r| StateRow {
+            minute_unix: num(&r["minute_unix"]).unwrap_or(0.0) as i64,
+            model: r["model"].as_str().unwrap_or("?").to_string(),
+            calls: num(&r["calls"]).unwrap_or(0.0) as u64,
+            p50_ms: num(&r["p50_ns"]).unwrap_or(0.0) / 1e6,
+            p95_ms: num(&r["p95_ns"]).unwrap_or(0.0) / 1e6,
+            kv_cache_max: num(&r["kv_cache_max"]),
+            running_max: num(&r["running_max"]),
+            waiting_max: num(&r["waiting_max"]),
+            gpu_busy_max: num(&r["gpu_busy_max"]),
+        })
+        .collect())
+}
+
+fn print_server_state(rows: &[StateRow], since: std::time::Duration) {
+    println!(
+        "\nserver state — the slowest minutes of the last {:.1} h, by p95 (state: the peak in \
+         the minute)",
+        since.as_secs_f64() / 3600.0
+    );
+    println!(
+        "{:<17} {:<28} {:>6} {:>9} {:>9} {:>9} {:>8} {:>8} {:>9}",
+        "minute (UTC)",
+        "model",
+        "calls",
+        "p50",
+        "p95",
+        "kv cache",
+        "running",
+        "waiting",
+        "gpu busy"
+    );
+    let pct = |v: Option<f64>| v.map_or_else(|| "-".to_string(), |v| format!("{:.1}%", v * 100.0));
+    let count = |v: Option<f64>| v.map_or_else(|| "-".to_string(), |v| format!("{v:.0}"));
+    for r in rows {
+        let minute = chrono::DateTime::from_timestamp(r.minute_unix, 0)
+            .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
+            .unwrap_or_default();
+        let model: String = if r.model.chars().count() <= 28 {
+            r.model.clone()
+        } else {
+            let mut t: String = r.model.chars().take(27).collect();
+            t.push('…');
+            t
+        };
+        println!(
+            "{:<17} {:<28} {:>6} {:>9.1} {:>9.1} {:>9} {:>8} {:>8} {:>9}",
+            minute,
+            model,
+            r.calls,
+            r.p50_ms,
+            r.p95_ms,
+            pct(r.kv_cache_max),
+            count(r.running_max),
+            count(r.waiting_max),
+            pct(r.gpu_busy_max)
+        );
+    }
+    let no_state = rows.iter().all(|r| {
+        r.kv_cache_max.is_none()
+            && r.running_max.is_none()
+            && r.waiting_max.is_none()
+            && r.gpu_busy_max.is_none()
+    });
+    if rows.is_empty() {
+        println!("(no LLM calls in the window)");
+    } else if no_state {
+        println!(
+            "\nnote: no server metrics in these minutes. Point a Collector's metrics pipeline at \
+             evald: docs/INFERENCE-SERVERS.md § Server state."
+        );
+    } else {
+        println!(
+            "\nnote: kv cache, running and waiting are the busiest server's peak for the model \
+             (or, when none reports it in the minute, of servers that label no model); gpu busy \
+             is the busiest GPU's."
+        );
+    }
+}
+
+/// What `evald latency` reports, besides the groups.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Extras {
+    /// `--server-state`: each minute beside the servers' state, over this window.
+    pub server_state: Option<std::time::Duration>,
+}
+
 /// `evald latency` — open the store, compute the report, print it.
 pub async fn latency_command(
     dimension: Dimension,
     data_dir: &Path,
     limit: usize,
+    as_json: bool,
+    extras: Extras,
 ) -> anyhow::Result<()> {
     let store = Store::open(
         data_dir,
@@ -425,8 +705,33 @@ pub async fn latency_command(
     )
     .map_err(|e| anyhow::anyhow!("opening store at {}: {e}", data_dir.display()))?;
     let rows = latency_rows(&store, dimension, limit).await?;
+    let server = server_rows(&store).await?;
+    let state = match extras.server_state {
+        Some(since) => {
+            let now = crate::mstore::now_unix_nano();
+            let cutoff = now.saturating_sub(since.as_nanos().min(u64::MAX as u128) as u64);
+            Some((since, server_state_rows(&store, cutoff, limit).await?))
+        }
+        None => None,
+    };
+    if as_json {
+        let server: Vec<serde_json::Value> = server.iter().map(ServerRow::to_json).collect();
+        let mut doc = serde_json::json!({
+            "by": dimension.label(),
+            "rows": rows,
+            "server": server,
+        });
+        if let Some((_, state)) = &state {
+            doc["server_state"] = serde_json::to_value(state)?;
+        }
+        println!("{}", serde_json::to_string_pretty(&doc)?);
+        return Ok(());
+    }
     print_report(dimension, &rows);
-    print_server(&server_rows(&store).await?);
+    print_server(&server);
+    if let Some((since, state)) = &state {
+        print_server_state(state, *since);
+    }
     Ok(())
 }
 
@@ -787,7 +1092,7 @@ mod tests {
             .unwrap();
 
         // One model call, the app's: its tokens once, not twice.
-        let cost = crate::cost::cost_rows(&store, crate::cost::Dimension::Model, 10)
+        let cost = crate::cost::cost_rows(&store, &crate::cost::Dimension::Model, 10)
             .await
             .unwrap();
         let tokens: i64 = cost.iter().map(|r| r["tokens"].as_i64().unwrap_or(0)).sum();
@@ -846,5 +1151,31 @@ mod tests {
         let rows = server_rows(&store).await.unwrap();
         assert_eq!((rows[0].calls, rows[0].parented), (1, 0), "{rows:#?}");
         assert_eq!(rows[0].outside_p50_ms, None);
+    }
+
+    #[test]
+    fn a_server_row_s_json_names_each_phase() {
+        let row = ServerRow {
+            model: "qwen".into(),
+            calls: 3,
+            parented: 2,
+            phases: vec![("queue", Some(1.5), Some(4.0)), ("prefill", None, None)],
+            outside_p50_ms: Some(0.25),
+            outside_p95_ms: None,
+        };
+        assert_eq!(
+            row.to_json(),
+            serde_json::json!({
+                "model": "qwen",
+                "calls": 3,
+                "parented": 2,
+                "phases": {
+                    "queue": { "p50_ms": 1.5, "p95_ms": 4.0 },
+                    "prefill": { "p50_ms": null, "p95_ms": null },
+                },
+                "outside_p50_ms": 0.25,
+                "outside_p95_ms": null,
+            })
+        );
     }
 }

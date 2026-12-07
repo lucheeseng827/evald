@@ -1,15 +1,17 @@
-//! The on-disk format freeze (C12): a data-dir written by format 1 must keep opening,
-//! reading and answering the same, release after release.
+//! The on-disk format freeze (C12): a data-dir written by any format this release reads must
+//! keep opening, reading and answering the same, release after release.
 //!
-//! `tests/fixtures/format-v1/` is a **committed** data-dir — WAL segment, flush blocks, a
-//! merged block, the redb index and score store, and the `FORMAT` marker. Nothing in the
-//! test regenerates it: it is a recording of what evald wrote at the freeze, and the tests
-//! below read it with today's code. A change that makes them fail is a format break, and
-//! the answer is a format version and a migration, not a new fixture.
+//! `tests/fixtures/format-v1/` and `format-v2/` are **committed** data-dirs, one per format:
+//! WAL segment, flush blocks, a merged block, the redb index and score store, the `FORMAT`
+//! marker, and from format 2 the metrics store's minute blocks and checkpoint. Nothing in the
+//! suite regenerates them: each is a recording of what evald wrote at that format, and the
+//! tests below read them with today's code. A change that makes them fail is a format break,
+//! and the answer is a format version and a migration, not a new fixture.
 //!
-//! Regenerating is deliberately awkward and explicit — `EVALD_REGEN_FIXTURE=1 cargo test
-//! --test format_freeze regenerate -- --ignored --nocapture` — and is only correct when the
-//! format version itself has been bumped.
+//! Recording is deliberately awkward and explicit — `EVALD_REGEN_FIXTURE=1 cargo test --test
+//! format_freeze regenerate -- --ignored --nocapture` — and only ever writes the fixture of the
+//! format this build writes. It is only correct when that format has just been bumped, and an
+//! older format's recording is never rewritten: this build cannot write it.
 //!
 //! The compatibility policy these pin (`docs/FORMAT.md`):
 //!
@@ -24,17 +26,26 @@ use std::process::Command;
 
 use evald::{Store, StoreConfig};
 
-fn fixture_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/format-v1")
+/// The committed recording of on-disk format `format`.
+fn fixture(format: u32) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/format-v{format}"))
 }
 
-/// Copy the committed fixture into a temp dir. Every test works on its own copy: opening a
-/// store mutates the directory (it stamps, sweeps and may compact), and the fixture is a
-/// recording that must not change.
+fn fixture_dir() -> PathBuf {
+    fixture(1)
+}
+
+/// Copy the committed format-1 fixture into a temp dir. Every test works on its own copy:
+/// opening a store mutates the directory (it stamps, sweeps and may compact), and the fixture
+/// is a recording that must not change.
 fn copy_fixture() -> (tempfile::TempDir, PathBuf) {
+    copy_fixture_of(1)
+}
+
+fn copy_fixture_of(format: u32) -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let dst = tmp.path().join("data");
-    copy_tree(&fixture_dir(), &dst);
+    copy_tree(&fixture(format), &dst);
     (tmp, dst)
 }
 
@@ -262,7 +273,7 @@ async fn a_newer_on_disk_format_is_refused_with_an_explanation() {
     let (_tmp, dir) = copy_fixture();
     let mut marker: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(dir.join("FORMAT")).unwrap()).unwrap();
-    marker["format"] = serde_json::json!(2);
+    marker["format"] = serde_json::json!(3);
     marker["evald_version"] = serde_json::json!("9.9.9");
     fs::write(dir.join("FORMAT"), marker.to_string()).unwrap();
 
@@ -271,9 +282,9 @@ async fn a_newer_on_disk_format_is_refused_with_an_explanation() {
         Ok(_) => panic!("a newer on-disk format must be refused, not opened"),
     };
     for want in [
-        "format 2",
+        "format 3",
         "9.9.9",
-        "reads formats up to 1",
+        "reads formats up to 2",
         "Upgrade evald",
     ] {
         assert!(msg.contains(want), "{want:?} missing from: {msg}");
@@ -308,6 +319,8 @@ async fn evald_migrate_reports_and_stamps() {
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("stamped"));
     assert!(dir.join("FORMAT").exists());
+    // Stamped as format 1, then taken to 2: the metrics store's directory is there.
+    assert!(dir.join("metrics").is_dir());
 
     // Idempotent: a second run has nothing to do and says so.
     let out = migrate(&[]);
@@ -317,18 +330,288 @@ async fn evald_migrate_reports_and_stamps() {
     // And it refuses a newer format rather than "migrating" one it cannot read.
     let mut marker: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(dir.join("FORMAT")).unwrap()).unwrap();
-    marker["format"] = serde_json::json!(2);
+    marker["format"] = serde_json::json!(3);
     fs::write(dir.join("FORMAT"), marker.to_string()).unwrap();
     let out = migrate(&[]);
     assert!(!out.status.success(), "a newer format exits non-zero");
     assert!(String::from_utf8_lossy(&out.stderr).contains("Upgrade evald"));
 }
 
+/// Format 2 adds the metrics store. The format-1 fixture still opens, with the metrics store
+/// off and nothing created; `evald migrate` takes it to format 2 without touching a block; then
+/// the store opens with the metrics store on.
+#[tokio::test]
+async fn a_format_1_dir_migrates_to_2_by_adding_metrics_and_nothing_else() {
+    let (_tmp, dir) = copy_fixture();
+    let with_metrics = || evald::StoreConfig {
+        metrics: Some(evald::mstore::MetricsConfig::default()),
+        ..read_only_config()
+    };
+    let store = Store::open(&dir, with_metrics()).expect("format 1 still opens");
+    assert!(store.metrics_store().is_none());
+    assert!(store
+        .metrics_off_reason()
+        .unwrap()
+        .contains("evald migrate"));
+    assert_eq!(store.query(None, 100).unwrap().len(), 5);
+    drop(store);
+    assert!(!dir.join("metrics").exists(), "opening never migrates");
+
+    let before = inventory(&dir);
+    let out = Command::new(env!("CARGO_BIN_EXE_evald"))
+        .args(["migrate", "--data-dir"])
+        .arg(&dir)
+        .output()
+        .expect("spawn evald migrate");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("from format 1 to format 2"), "{stdout}");
+    let marker: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("FORMAT")).unwrap()).unwrap();
+    assert_eq!(
+        (marker["format"].as_u64(), marker["stamped_from"].as_str()),
+        (Some(2), Some("format 1"))
+    );
+    assert!(dir.join("metrics").is_dir());
+    for f in before.iter().filter(|f| f.starts_with("blocks/")) {
+        assert_eq!(
+            digest(&fixture_dir().join(f)),
+            digest(&dir.join(f)),
+            "{f} was rewritten"
+        );
+    }
+
+    let store = Store::open(&dir, with_metrics()).expect("format 2 opens");
+    assert!(
+        store.metrics_store().is_some(),
+        "the metrics store is on after migrating"
+    );
+    assert_eq!(
+        store.query(None, 100).unwrap().len(),
+        5,
+        "the spans are where they were"
+    );
+}
+
+// --- format 2: format 1 plus the metrics store -----------------------------------------
+
+/// The format-2 recording, file for file.
+const LAYOUT_V2: &[&str] = &[
+    "FORMAT",
+    "blocks/2023/11/14/22/merged-00000000000000000001-00000000000000000002.parquet",
+    "blocks/2023/11/14/23/00000000000000000003-0.parquet",
+    "index.redb",
+    "metrics/2023/11/14/22/h-472222.parquet",
+    "metrics/2023/11/14/22/m-28333333.parquet",
+    "metrics/2023/11/14/22/m-28333334.parquet",
+    "metrics/state.json",
+    "scores.redb",
+    "wal/00000000000000000004.wal",
+    "wal/00000000000000000005.wal",
+];
+
+fn with_metrics() -> StoreConfig {
+    StoreConfig {
+        metrics: Some(evald::mstore::MetricsConfig::default()),
+        ..read_only_config()
+    }
+}
+
+#[tokio::test]
+async fn the_frozen_format_2_layout_has_not_drifted() {
+    assert_eq!(
+        inventory(&fixture(2)),
+        LAYOUT_V2,
+        "the committed format-2 fixture changed — if this is intentional the on-disk FORMAT \
+         version must be bumped and a migration written (docs/FORMAT.md)"
+    );
+}
+
+#[tokio::test]
+async fn a_format_2_data_dir_opens_and_reads_its_metrics() {
+    let (_tmp, dir) = copy_fixture_of(2);
+    let store = Store::open(&dir, with_metrics()).unwrap();
+    assert!(
+        store.metrics_store().is_some(),
+        "{:?}",
+        store.metrics_off_reason()
+    );
+
+    let n = |r: &evald::sql::SqlResponse| r.rows[0]["n"].clone();
+    let spans = evald::sql::query(&store, "SELECT count(*) AS n FROM spans", 10)
+        .await
+        .unwrap();
+    assert_eq!(n(&spans), 5, "the span store is format 1's, read as before");
+
+    let rows = evald::sql::query(
+        &store,
+        "SELECT minute_unix, name, kind, gauge_last, gauge_min, gauge_max, sum_delta, \
+                hist_count, hist_sum, hist_bounds, service, host, model \
+         FROM metrics ORDER BY minute_unix, name",
+        20,
+    )
+    .await
+    .unwrap();
+    let a = (MINUTE_A / S) as i64;
+    let row = |minute: i64, name: &str| {
+        rows.rows
+            .iter()
+            .find(|r| r["minute_unix"] == minute && r["name"] == name)
+            .unwrap_or_else(|| panic!("{minute} {name} in {:?}", rows.rows))
+            .clone()
+    };
+    assert_eq!(
+        rows.rows.len(),
+        6,
+        "each row once: from the hour block, not again from the minutes it replaced: {:?}",
+        rows.rows
+    );
+    let gauge = row(a, "vllm:kv_cache_usage_perc");
+    assert_eq!(
+        (
+            &gauge["gauge_last"],
+            &gauge["gauge_min"],
+            &gauge["gauge_max"]
+        ),
+        (
+            &serde_json::json!(0.5),
+            &serde_json::json!(0.25),
+            &serde_json::json!(0.5)
+        )
+    );
+    assert_eq!(
+        (&gauge["service"], &gauge["host"], &gauge["model"]),
+        (
+            &serde_json::json!("vllm"),
+            &serde_json::json!("gpu-1"),
+            &serde_json::json!("gpt-4o")
+        )
+    );
+    assert_eq!(row(a + 60, "vllm:prompt_tokens_total")["sum_delta"], 60.0);
+    let latency = row(a + 60, "vllm:e2e_request_latency_seconds");
+    assert_eq!(latency["hist_count"], 3);
+    assert_eq!(latency["hist_sum"], 1.75);
+    assert_eq!(latency["hist_bounds"], "[0.5,1.0]");
+
+    // Its spans join its metrics on the minute and the model.
+    let joined = evald::sql::query(
+        &store,
+        "SELECT count(*) AS n FROM spans s JOIN metrics m \
+           ON m.minute_unix = CAST(s.start_unix_nano / 60000000000 AS BIGINT) * 60 \
+          AND m.model = s.model AND m.name = 'vllm:kv_cache_usage_perc'",
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(n(&joined), 1, "t-alpha/a1, gpt-4o, in minute A");
+
+    // The checkpoint and the blocks' footers read as written.
+    let cp = evald::mstore::block::read_checkpoint(&dir.join("metrics"))
+        .unwrap()
+        .expect("a checkpoint");
+    assert_eq!(cp.last_closed_minute, Some(a / 60 + 1));
+    assert_eq!(cp.streams.len(), 2, "the counter and the histogram");
+    let kv = footer_kv(&dir.join("metrics/2023/11/14/22/m-28333333.parquet"));
+    assert_eq!(kv["evald.format"], "2");
+    assert_eq!(kv["evald.metrics.minute"], (a / 60).to_string());
+    let kv = footer_kv(&dir.join("metrics/2023/11/14/22/h-472222.parquet"));
+    assert_eq!(kv["evald.format"], "2");
+    assert_eq!(kv["evald.metrics.hour"], (a / 3600).to_string());
+    assert_eq!(
+        kv["evald.merged_from"],
+        r#"["metrics/2023/11/14/22/m-28333333.parquet","metrics/2023/11/14/22/m-28333334.parquet"]"#
+    );
+}
+
+fn footer_kv(block: &Path) -> std::collections::BTreeMap<String, String> {
+    let footer =
+        parquet::file::reader::SerializedFileReader::new(fs::File::open(block).unwrap()).unwrap();
+    parquet::file::reader::FileReader::metadata(&footer)
+        .file_metadata()
+        .key_value_metadata()
+        .unwrap()
+        .iter()
+        .map(|k| (k.key.clone(), k.value.clone().unwrap_or_default()))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_format_2_merge_s_inputs_go_after_the_grace_and_its_rows_stay() {
+    let (_tmp, dir) = copy_fixture_of(2);
+    let metrics_dir = dir.join("metrics");
+    let removed = evald::mstore::merge::remove_replaced(
+        &metrics_dir,
+        std::time::Duration::ZERO,
+        std::time::SystemTime::now() + std::time::Duration::from_secs(1),
+        // 23:03 on the fixture's day: hour 22 is frozen.
+        ((MINUTE_A + 50 * 60 * S) / (60 * S)) as i64,
+    )
+    .unwrap();
+    assert_eq!((removed.blocks, removed.live), (2, 1));
+    assert_eq!(
+        inventory(&metrics_dir),
+        ["2023/11/14/22/h-472222.parquet", "state.json"]
+    );
+    let store = Store::open(&dir, with_metrics()).unwrap();
+    let n = evald::sql::query(&store, "SELECT count(*) AS n FROM metrics", 10)
+        .await
+        .unwrap();
+    assert_eq!(n.rows[0]["n"], 6);
+}
+
+#[tokio::test]
+async fn a_format_2_counter_resumes_from_its_checkpoint() {
+    let (_tmp, dir) = copy_fixture_of(2);
+    // Opened at the fixture's own clock, a minute after its last closed one.
+    let metrics =
+        evald::mstore::MetricsStore::open(&dir, evald::mstore::MetricsConfig::default()).unwrap();
+    let at = MINUTE_A + 130 * S;
+    let mut next = metrics_recording().pop().unwrap().1;
+    for m in &mut next.resource_metrics[0].scope_metrics[0].metrics {
+        if let Some(opentelemetry_proto::tonic::metrics::v1::metric::Data::Sum(sum)) =
+            m.data.as_mut()
+        {
+            sum.data_points[0].time_unix_nano = at;
+            sum.data_points[0].value = Some(
+                opentelemetry_proto::tonic::metrics::v1::number_data_point::Value::AsDouble(175.0),
+            );
+        }
+    }
+    next.resource_metrics[0].scope_metrics[0]
+        .metrics
+        .retain(|m| m.name == "vllm:prompt_tokens_total");
+    metrics.ingest(&next, at + S);
+    metrics.close_due(MINUTE_A + 200 * S).unwrap();
+    drop(metrics);
+
+    let store = Store::open(&dir, read_only_config()).unwrap();
+    let r = evald::sql::query(
+        &store,
+        &format!(
+            "SELECT sum_delta FROM metrics WHERE name = 'vllm:prompt_tokens_total' \
+             AND minute_unix = {}",
+            (MINUTE_A / S) as i64 + 120
+        ),
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        r.rows[0]["sum_delta"], 15.0,
+        "175 measured from the recorded 160, not a new baseline"
+    );
+}
+
 // --- regeneration (only after a deliberate format bump) ----------------------------------
 
-/// Rewrite `tests/fixtures/format-v1/`. NOT part of the suite: it is the recording step,
-/// and re-recording is how a format break hides itself. Run it only when the on-disk format
-/// version has been bumped on purpose, and commit the result as the new frozen fixture.
+/// Record `tests/fixtures/format-v<N>/` for the format N this build writes. NOT part of the
+/// suite: it is the recording step, and re-recording is how a format break hides itself. Run it
+/// only when the on-disk format version has been bumped on purpose, and commit the result as
+/// that format's frozen fixture, beside the older ones.
 #[tokio::test]
 #[ignore = "regenerates the committed fixture; only correct after a deliberate format bump"]
 async fn regenerate() {
@@ -337,7 +620,7 @@ async fn regenerate() {
         Ok("1"),
         "set EVALD_REGEN_FIXTURE=1 to confirm you mean to re-record the frozen format"
     );
-    let dir = fixture_dir();
+    let dir = fixture(evald::store::format::FORMAT_VERSION);
     if dir.exists() {
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -382,6 +665,7 @@ async fn regenerate() {
 
     store
         .put_scores(&[evald::Score {
+            reviewer: None,
             id: "sc-1".into(),
             target: evald::ScoreTarget::Span("a1".into()),
             name: "helpfulness".into(),
@@ -404,6 +688,21 @@ async fn regenerate() {
     store.seal_now().await.unwrap();
     drop(store);
 
+    // Format 2: two closed minutes of the metrics store, at a fixed clock. Minute A holds the
+    // gauge; the counter and the histogram set their baselines in it. Minute B holds all three.
+    let metrics =
+        evald::mstore::MetricsStore::open(&dir, evald::mstore::MetricsConfig::default()).unwrap();
+    for (at, req) in metrics_recording() {
+        metrics.ingest(&req, at + S);
+    }
+    metrics.close_due(MINUTE_A + 140 * S).unwrap();
+    // 23:03: hour 22 can gain no more minutes, so its two merge into an hour block. The minutes
+    // stay, as they do for the merge's grace, and as a crash in that window leaves them: the
+    // fixture holds a merged block beside the blocks it replaced.
+    let merged = metrics.maintain(MINUTE_A + 50 * 60 * S).unwrap();
+    assert_eq!(merged.merged.merges, 1, "{merged:?}");
+    drop(metrics);
+
     // `blobs/` is created empty by every open and carries nothing here; leaving it out keeps
     // the fixture to files that actually encode format.
     let _ = fs::remove_dir(dir.join("blobs"));
@@ -411,6 +710,99 @@ async fn regenerate() {
     for f in inventory(&dir) {
         println!("  {f}");
     }
+}
+
+const S: u64 = 1_000_000_000;
+/// The minute the format-2 fixture's first metrics fall in: 2023-11-14T22:13:00Z, the minute of
+/// its first spans.
+const MINUTE_A: u64 = 1_700_000_000_000_000_000 / 60_000_000_000 * 60_000_000_000;
+
+/// What the format-2 fixture's metrics store was sent, in order: `(time, export)`.
+fn metrics_recording() -> Vec<(
+    u64,
+    opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest,
+)> {
+    use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+    use opentelemetry_proto::tonic::common::v1::{any_value, AnyValue, KeyValue};
+    use opentelemetry_proto::tonic::metrics::v1::{
+        metric::Data, number_data_point::Value as V, Gauge, Histogram, HistogramDataPoint, Metric,
+        NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum,
+    };
+    let kv = |k: &str, v: &str| KeyValue {
+        key: k.into(),
+        value: Some(AnyValue {
+            value: Some(any_value::Value::StringValue(v.into())),
+        }),
+        ..Default::default()
+    };
+    let export = |at: u64, kv_cache: f64, prompt_tokens: f64, latency: (u64, f64, Vec<u64>)| {
+        let point = |v: f64| NumberDataPoint {
+            time_unix_nano: at,
+            value: Some(V::AsDouble(v)),
+            attributes: vec![kv("model_name", "gpt-4o")],
+            ..Default::default()
+        };
+        ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                resource: Some(opentelemetry_proto::tonic::resource::v1::Resource {
+                    attributes: vec![kv("service.name", "vllm"), kv("host.name", "gpu-1")],
+                    ..Default::default()
+                }),
+                scope_metrics: vec![ScopeMetrics {
+                    metrics: vec![
+                        Metric {
+                            name: "vllm:kv_cache_usage_perc".into(),
+                            data: Some(Data::Gauge(Gauge {
+                                data_points: vec![point(kv_cache)],
+                            })),
+                            ..Default::default()
+                        },
+                        Metric {
+                            name: "vllm:prompt_tokens_total".into(),
+                            data: Some(Data::Sum(Sum {
+                                data_points: vec![point(prompt_tokens)],
+                                aggregation_temporality: 2,
+                                is_monotonic: true,
+                            })),
+                            ..Default::default()
+                        },
+                        Metric {
+                            name: "vllm:e2e_request_latency_seconds".into(),
+                            data: Some(Data::Histogram(Histogram {
+                                data_points: vec![HistogramDataPoint {
+                                    time_unix_nano: at,
+                                    attributes: vec![kv("model_name", "gpt-4o")],
+                                    count: latency.0,
+                                    sum: Some(latency.1),
+                                    explicit_bounds: vec![0.5, 1.0],
+                                    bucket_counts: latency.2,
+                                    ..Default::default()
+                                }],
+                                aggregation_temporality: 2,
+                            })),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }
+    };
+    vec![
+        (
+            MINUTE_A + 10 * S,
+            export(MINUTE_A + 10 * S, 0.25, 100.0, (2, 1.25, vec![1, 1, 0])),
+        ),
+        (
+            MINUTE_A + 40 * S,
+            export(MINUTE_A + 40 * S, 0.5, 100.0, (2, 1.25, vec![1, 1, 0])),
+        ),
+        (
+            MINUTE_A + 70 * S,
+            export(MINUTE_A + 70 * S, 0.75, 160.0, (5, 3.0, vec![2, 2, 1])),
+        ),
+    ]
 }
 
 /// Minimal span, matching the shape the OTLP normalizer produces.

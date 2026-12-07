@@ -1,14 +1,19 @@
 # evald as a GitHub Action: install a pinned evald, run an eval or a suite, gate the job on it.
 #
-#   - uses: lucheeseng827/evald@v0.5.1
+#   - uses: lucheeseng827/evald@v0.6.0
 #     with:
 #       config: evals/eval.yaml
 #
 # The job fails exactly when evald's gate does (exit 1), or when evald could not run (exit 2).
-# The JUnit report renders in test-report tooling; the run's output lands in the job summary.
+# The JUnit report renders in test-report tooling; the report lands in the job summary.
 # Linux and macOS runners (the installer has no Windows path). Nothing here calls out beyond
 # downloading the release, and the archive is checksum-verified (and signature-verified when
 # cosign is on the runner) before it is installed.
+#
+# Opt-in: `compare: previous` also compares the run with the last one in the (cached) data
+# directory, and `comment: true` posts the report as ONE pull-request comment, edited in place on
+# every re-run. The comment is the only step that calls the GitHub API, it runs after the eval,
+# and it needs `permissions: pull-requests: write` on the job.
 name: evald eval gate
 description: Install evald, run an offline eval or suite, and gate the job on it.
 author: evald
@@ -24,7 +29,7 @@ inputs:
     description: "`eval` (evald eval run) or `suite` (evald suite run)."
     default: eval
   version:
-    description: The evald release to install, e.g. v0.5.1. `latest` follows the newest release; pin it for a reproducible gate.
+    description: The evald release to install, e.g. v0.6.0. `latest` follows the newest release; pin it for a reproducible gate.
     default: latest
   data-dir:
     description: Where `eval run` keeps the run's scores (ignored by `suite`).
@@ -35,6 +40,24 @@ inputs:
   args:
     description: Extra arguments for the command, split on whitespace (e.g. `--estimate`).
     default: ""
+  compare:
+    description: "With `command: eval`, also run `evald eval compare` of this run against a baseline: `previous` (the last run of the same eval in `data-dir`, which you cache between builds) or a run id. Empty: no comparison."
+    default: ""
+  compare-args:
+    description: Gates for the comparison, split on whitespace, e.g. `--fail-on-regression --significance` or `--non-inferior --margin 0.02`. Without one, the comparison is reported, not gated.
+    default: ""
+  comment:
+    description: "`true` posts the report as one pull-request comment, edited in place on re-runs (needs `pull-requests: write`). Off by default."
+    default: "false"
+  github-token:
+    description: The token the comment step uses; nothing else uses it.
+    default: ${{ github.token }}
+  comment-key:
+    description: One comment per key, for a workflow with several evald jobs (a matrix, an eval and a suite) that would otherwise share one. Letters, digits, `.`, `_` and `-`. Empty (the default) is one comment per pull request.
+    default: ""
+  comment-author:
+    description: The login the token posts as, when it is not the workflow's own token (which posts as `github-actions[bot]`) and cannot read `GET /user` (a GitHub App's token posts as `<app-slug>[bot]`). Only comments by this login are ever edited.
+    default: ""
 
 outputs:
   exit-code:
@@ -43,6 +66,15 @@ outputs:
   junit:
     description: Path of the JUnit XML report.
     value: ${{ inputs.junit }}
+  run-id:
+    description: The eval run's id (empty for a suite, or when the run could not start).
+    value: ${{ steps.run.outputs.run-id }}
+  report-json:
+    description: Path of the run's `evald.report/v1` JSON report (the comparison's, with `compare`).
+    value: ${{ steps.run.outputs.report-json }}
+  report-markdown:
+    description: Path of the Markdown report, the body the comment step posts.
+    value: ${{ steps.run.outputs.report-markdown }}
 
 runs:
   using: composite
@@ -58,7 +90,7 @@ runs:
         sh "$INSTALLER"
         echo "$EVALD_INSTALL_DIR" >> "$GITHUB_PATH"
 
-    - name: Run the gate
+    - name: Run the eval
       id: run
       shell: bash
       env:
@@ -67,32 +99,33 @@ runs:
         DATA_DIR: ${{ inputs.data-dir }}
         JUNIT: ${{ inputs.junit }}
         ARGS: ${{ inputs.args }}
+        COMPARE: ${{ inputs.compare }}
+        COMPARE_ARGS: ${{ inputs.compare-args }}
+        SCRIPT: ${{ github.action_path }}/evald-ci.sh
       run: |
-        set -uo pipefail
-        case "$COMMAND" in
-          eval) cmd=(evald eval run --config "$CONFIG" --data-dir "$DATA_DIR" --junit "$JUNIT") ;;
-          suite) cmd=(evald suite run --config "$CONFIG" --junit "$JUNIT") ;;
-          *) echo "::error::command must be eval or suite, not '$COMMAND'"; echo "exit-code=2" >> "$GITHUB_OUTPUT"; exit 2 ;;
-        esac
-        # Extra arguments split on whitespace, deliberately (no eval, no globbing).
-        set -f
-        # shellcheck disable=SC2206
-        extra=($ARGS)
-        set +f
-        out="$RUNNER_TEMP/evald-output.txt"
-        # `${extra[@]+...}`: Bash 3.2 (macOS runners) calls an empty array unbound under set -u.
-        "${cmd[@]}" ${extra[@]+"${extra[@]}"} 2>&1 | tee "$out"
-        code=${PIPESTATUS[0]}
-        echo "exit-code=$code" >> "$GITHUB_OUTPUT"
-        {
-          case "$code" in
-            0) echo "### evald: passed" ;;
-            1) echo "### evald: the gate failed" ;;
-            *) echo "### evald: could not run (exit $code)" ;;
-          esac
-          echo
-          echo '```text'
-          tail -n 200 "$out"
-          echo '```'
-        } >> "$GITHUB_STEP_SUMMARY"
-        exit "$code"
+        # Records the verdict and never fails, so the comment step still runs on a failed gate
+        # (when it matters most); the last step fails the job on it.
+        EVALD_CI_DIR="$RUNNER_TEMP" \
+        EVALD_CI_OUTPUT="$GITHUB_OUTPUT" \
+        EVALD_CI_SUMMARY="$GITHUB_STEP_SUMMARY" \
+        EVALD_CI_LINK="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+          bash "$SCRIPT"
+
+    - name: Comment on the pull request
+      if: ${{ inputs.comment == 'true' }}
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        EVALD_COMMENT_KEY: ${{ inputs.comment-key }}
+        EVALD_COMMENT_AUTHOR: ${{ inputs.comment-author }}
+        SCRIPT: ${{ github.action_path }}/pr-comment.sh
+        BODY: ${{ steps.run.outputs.report-markdown }}
+      run: |
+        # A comment that cannot be posted is a warning, never a different verdict.
+        bash "$SCRIPT" github "$BODY" || echo "::warning::evald: the pull-request comment was not posted; the gate is unaffected"
+
+    - name: Gate on the result
+      shell: bash
+      env:
+        CODE: ${{ steps.run.outputs.exit-code }}
+      run: exit "${CODE:-2}"

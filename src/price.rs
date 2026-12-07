@@ -84,6 +84,110 @@ struct Tier {
     cache_write: Option<f64>,
 }
 
+/// The service tier a request ran on, which a provider prices apart: OpenAI's `flex` and
+/// `priority`, a Batch API job, Anthropic's `priority` and batch. Everything else (`default`,
+/// `auto`, `standard`, `scale`, or no tier said) is [`ServiceTier::Standard`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ServiceTier {
+    #[default]
+    Standard,
+    Batch,
+    Flex,
+    Priority,
+}
+
+impl ServiceTier {
+    /// The suffix LiteLLM puts on a key priced for this tier: `input_cost_per_token_flex`.
+    fn suffix(self) -> &'static str {
+        match self {
+            ServiceTier::Standard => "",
+            ServiceTier::Batch => "_batches",
+            ServiceTier::Flex => "_flex",
+            ServiceTier::Priority => "_priority",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ServiceTier::Standard => "standard",
+            ServiceTier::Batch => "batch",
+            ServiceTier::Flex => "flex",
+            ServiceTier::Priority => "priority",
+        }
+    }
+
+    /// A tier as a provider names it: `flex`, `priority`, `batch`; anything else is standard.
+    pub fn parse(s: &str) -> ServiceTier {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "flex" => ServiceTier::Flex,
+            "priority" => ServiceTier::Priority,
+            "batch" | "batches" => ServiceTier::Batch,
+            _ => ServiceTier::Standard,
+        }
+    }
+
+    const PRICED: [ServiceTier; 3] = [ServiceTier::Batch, ServiceTier::Flex, ServiceTier::Priority];
+}
+
+/// The attributes a span says its service tier in, the tier the response ran on before the one
+/// the request asked for (`auto` asks, the response says what was given). The OpenAI
+/// conventions' keys, current and before their rename.
+pub const SERVICE_TIER_ATTRIBUTES: [&str; 4] = [
+    "openai.response.service_tier",
+    "gen_ai.openai.response.service_tier",
+    "openai.request.service_tier",
+    "gen_ai.openai.request.service_tier",
+];
+
+/// [`service_tier`]'s input as SQL over a stored span: the value of the first of
+/// [`SERVICE_TIER_ATTRIBUTES`] it carries, which [`ServiceTier::parse`] reads, as at ingest.
+pub fn service_tier_sql() -> String {
+    first_attr_sql(&SERVICE_TIER_ATTRIBUTES)
+}
+
+/// The first of `keys` a stored span carries, as SQL (`attr`, crate::sql).
+fn first_attr_sql(keys: &[&str]) -> String {
+    let attrs: Vec<String> = keys
+        .iter()
+        .map(|k| format!("attr(raw_attributes_json, '{k}')"))
+        .collect();
+    format!("COALESCE({})", attrs.join(", "))
+}
+
+/// The attributes naming the model a span asked for, after the one it is stored under (the
+/// model that answered, when the span says): a span is priced by the first the table knows.
+pub const REQUESTED_MODEL_ATTRIBUTES: [&str; 2] = ["gen_ai.request.model", "llm.model_name"];
+
+/// [`REQUESTED_MODEL_ATTRIBUTES`] as SQL over a stored span: one expression each, in order, so
+/// a re-price tries each as ingest does.
+pub fn requested_model_sql() -> Vec<String> {
+    REQUESTED_MODEL_ATTRIBUTES
+        .iter()
+        .map(|k| format!("attr(raw_attributes_json, '{k}')"))
+        .collect()
+}
+
+/// A span's price: by the model it is stored under, else by the first model it asked for that
+/// the table knows (a server that answers under a name the table does not know, `/models/qwen`
+/// for `qwen2.5-7b`, say; or two instrumentations naming the request differently).
+pub fn lookup_for<'a>(
+    table: &'a PriceTable,
+    model: &str,
+    requested: &[&str],
+) -> Option<(&'a str, &'a Price)> {
+    table
+        .lookup(model)
+        .or_else(|| requested.iter().find_map(|m| table.lookup(m)))
+}
+
+/// The tier a span ran on, from the first of [`SERVICE_TIER_ATTRIBUTES`] it carries.
+pub fn service_tier(attributes: &BTreeMap<String, Value>) -> ServiceTier {
+    SERVICE_TIER_ATTRIBUTES
+        .iter()
+        .find_map(|k| attributes.get(*k).and_then(Value::as_str))
+        .map_or(ServiceTier::Standard, ServiceTier::parse)
+}
+
 /// The price of one model.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Price {
@@ -92,9 +196,17 @@ pub struct Price {
     reasoning: Option<f64>,
     /// Ascending by threshold.
     tiers: Vec<Tier>,
+    /// The price on each service tier the table names (`…_batches`, `…_flex`, `…_priority`
+    /// keys); a tier it does not name is priced as standard.
+    service: BTreeMap<ServiceTier, Price>,
 }
 
 impl Price {
+    /// The price on `tier`: its own rates where the table has them, else this (standard) one.
+    pub fn for_tier(&self, tier: ServiceTier) -> &Price {
+        self.service.get(&tier).unwrap_or(self)
+    }
+
     /// The base `(input, output)` USD per token, before any tier: what a report shows as "the"
     /// price of a model.
     pub fn base_rates(&self) -> (f64, f64) {
@@ -294,27 +406,73 @@ fn is_version_segment(seg: &str) -> bool {
     }
 }
 
-/// One LiteLLM entry -> a [`Price`]; `None` when it has no per-token price at all.
+/// One LiteLLM entry -> a [`Price`]; `None` when it has no per-token price at all. Each service
+/// tier the entry prices (an `input_cost_per_token_flex`, say) gets its own [`Price`], whose
+/// every rate the entry does not give for that tier is the standard one.
 fn parse_entry(e: &serde_json::Map<String, Value>) -> Option<Price> {
-    let num = |k: &str| e.get(k).and_then(Value::as_f64);
+    let mut price = parse_tier(e, ServiceTier::Standard)?;
+    for tier in ServiceTier::PRICED {
+        let suffix = tier.suffix();
+        // Any rate the entry gives for this tier: a base one, or an above-N one.
+        let named = e
+            .keys()
+            .filter_map(|k| k.strip_suffix(suffix))
+            .any(|k| BASE_RATE_KEYS.contains(&k) || tier_key(k).is_some());
+        if named {
+            if let Some(p) = parse_tier(e, tier) {
+                price.service.insert(tier, p);
+            }
+        }
+    }
+    Some(price)
+}
+
+/// The keys of an entry's base rates.
+const BASE_RATE_KEYS: [&str; 5] = [
+    "input_cost_per_token",
+    "output_cost_per_token",
+    "cache_read_input_token_cost",
+    "cache_creation_input_token_cost",
+    "output_cost_per_reasoning_token",
+];
+
+/// One entry's price on `tier`: each key with the tier's suffix, else the key without it.
+fn parse_tier(e: &serde_json::Map<String, Value>, tier: ServiceTier) -> Option<Price> {
+    let suffix = tier.suffix();
+    let own = |k: &str| e.get(&format!("{k}{suffix}")).and_then(Value::as_f64);
+    let num = |k: &str| own(k).or_else(|| e.get(k).and_then(Value::as_f64));
     let (input, output) = (num("input_cost_per_token"), num("output_cost_per_token"));
     if input.is_none() && output.is_none() {
         return None;
     }
+    // The standard above-N tiers, overlaid by the tier's own where it has them.
     let mut tiers: BTreeMap<u64, Tier> = BTreeMap::new();
-    for (k, v) in e {
-        let (Some((field, above)), Some(rate)) = (tier_key(k), v.as_f64()) else {
-            continue;
-        };
-        let t = tiers.entry(above).or_insert(Tier {
-            above,
-            ..Tier::default()
-        });
-        match field {
-            "input_cost_per_token" => t.input = Some(rate),
-            "output_cost_per_token" => t.output = Some(rate),
-            "cache_read_input_token_cost" => t.cache_read = Some(rate),
-            _ => t.cache_write = Some(rate),
+    let passes: &[ServiceTier] = match tier {
+        ServiceTier::Standard => &[ServiceTier::Standard],
+        _ => &[ServiceTier::Standard, tier],
+    };
+    for pass in passes {
+        for (k, v) in e {
+            let key = match pass.suffix() {
+                "" => k.as_str(),
+                sfx => match k.strip_suffix(sfx) {
+                    Some(k) => k,
+                    None => continue,
+                },
+            };
+            let (Some((field, above)), Some(rate)) = (tier_key(key), v.as_f64()) else {
+                continue;
+            };
+            let t = tiers.entry(above).or_insert(Tier {
+                above,
+                ..Tier::default()
+            });
+            match field {
+                "input_cost_per_token" => t.input = Some(rate),
+                "output_cost_per_token" => t.output = Some(rate),
+                "cache_read_input_token_cost" => t.cache_read = Some(rate),
+                _ => t.cache_write = Some(rate),
+            }
         }
     }
     Some(Price {
@@ -326,6 +484,7 @@ fn parse_entry(e: &serde_json::Map<String, Value>) -> Option<Price> {
         },
         reasoning: num("output_cost_per_reasoning_token"),
         tiers: tiers.into_values().collect(),
+        service: BTreeMap::new(),
     })
 }
 
@@ -547,7 +706,12 @@ pub fn derive<'a>(table: &'a PriceTable, span: &NormalizedSpan) -> Option<Derive
     if span.tokens.prompt.is_none() && span.tokens.completion.is_none() {
         return None;
     }
-    let (key, price) = table.lookup(model)?;
+    // Every requested-model attribute the span carries, in order, as a re-price reads them.
+    let requested: Vec<&str> = REQUESTED_MODEL_ATTRIBUTES
+        .iter()
+        .filter_map(|k| span.raw_attributes.get(*k).and_then(Value::as_str))
+        .collect();
+    let (key, price) = lookup_for(table, model, &requested)?;
     // A cost attribute evald could not read (a non-numeric string, say) is still the
     // instrumentor's cost: pricing over it would make the span look derived to a re-price, which
     // keys on the attribute's presence. Checked after the lookup, so an unknown model pays
@@ -556,6 +720,8 @@ pub fn derive<'a>(table: &'a PriceTable, span: &NormalizedSpan) -> Option<Derive
         return None;
     }
     let basis = detect_basis(&span.tokens, reported_total(span));
+    // A flex, batch or priority request is priced at that tier's rates.
+    let price = price.for_tier(service_tier(&span.raw_attributes));
     Some(Derived {
         cost: price_tokens(price, &span.tokens, basis),
         model: key,
@@ -864,12 +1030,178 @@ mod tests {
             derive(&table(), &s).unwrap().cost,
             250_000.0 * 2e-6 + 1000.0 * 3e-6,
         );
-        // At the threshold (not above) the base rates apply; `_priority` variants are ignored.
+        // At the threshold (not above) the base rates apply; a standard request is not priced
+        // by the `_priority` variants.
         let s = span("m-tier", tok(200_000, 1000, 0, 0, 0));
         approx(
             derive(&table(), &s).unwrap().cost,
             200_000.0 * 1e-6 + 1000.0 * 2e-6,
         );
+    }
+
+    // ── service tiers: batch, flex, priority ─────────────────────────────────────────────────
+
+    fn tiered() -> PriceTable {
+        PriceTable::from_json(
+            r#"{
+              "m-svc": {"input_cost_per_token": 2e-6, "output_cost_per_token": 8e-6,
+                        "cache_read_input_token_cost": 5e-7,
+                        "input_cost_per_token_flex": 1e-6, "output_cost_per_token_flex": 4e-6,
+                        "input_cost_per_token_priority": 3.5e-6, "output_cost_per_token_priority": 1.4e-5,
+                        "cache_read_input_token_cost_priority": 8.75e-7,
+                        "input_cost_per_token_batches": 1e-6, "output_cost_per_token_batches": 4e-6,
+                        "input_cost_per_token_above_200k_tokens": 4e-6,
+                        "input_cost_per_token_above_200k_tokens_flex": 2e-6}
+            }"#,
+        )
+        .unwrap()
+    }
+
+    fn on_tier(model: &str, t: Tokens, key: &str, tier: &str) -> NormalizedSpan {
+        let mut s = span(model, t);
+        s.raw_attributes
+            .insert(key.into(), Value::String(tier.into()));
+        s
+    }
+
+    #[test]
+    fn a_request_on_a_service_tier_is_priced_at_that_tier_s_rates() {
+        let t = tiered();
+        let cost = |s: &NormalizedSpan| derive(&t, s).unwrap().cost;
+        let key = "openai.response.service_tier";
+        approx(
+            cost(&span("m-svc", tok(1000, 100, 0, 0, 0))),
+            1000.0 * 2e-6 + 100.0 * 8e-6,
+        );
+        approx(
+            cost(&on_tier("m-svc", tok(1000, 100, 0, 0, 0), key, "flex")),
+            1000.0 * 1e-6 + 100.0 * 4e-6,
+        );
+        approx(
+            cost(&on_tier("m-svc", tok(1000, 100, 0, 0, 0), key, "priority")),
+            1000.0 * 3.5e-6 + 100.0 * 1.4e-5,
+        );
+        approx(
+            cost(&on_tier("m-svc", tok(1000, 100, 0, 0, 0), key, "batch")),
+            1000.0 * 1e-6 + 100.0 * 4e-6,
+        );
+        // A tier's own cache rate where the table has one; the standard one where it has not.
+        approx(
+            cost(&on_tier("m-svc", tok(1000, 0, 400, 0, 0), key, "priority")),
+            600.0 * 3.5e-6 + 400.0 * 8.75e-7,
+        );
+        approx(
+            cost(&on_tier("m-svc", tok(1000, 0, 400, 0, 0), key, "flex")),
+            600.0 * 1e-6 + 400.0 * 5e-7,
+        );
+        // Above 200k tokens: the tier's long-context rate, or the standard one it lacks.
+        approx(
+            cost(&on_tier("m-svc", tok(250_000, 0, 0, 0, 0), key, "flex")),
+            250_000.0 * 2e-6,
+        );
+        approx(
+            cost(&on_tier("m-svc", tok(250_000, 0, 0, 0, 0), key, "priority")),
+            250_000.0 * 4e-6,
+        );
+        // `default`, `auto`, `scale`: standard. A model with no tier rates: standard.
+        for other in ["default", "auto", "scale", "on_demand"] {
+            approx(
+                cost(&on_tier("m-svc", tok(1000, 100, 0, 0, 0), key, other)),
+                1000.0 * 2e-6 + 100.0 * 8e-6,
+            );
+        }
+        let base = table();
+        let plain = derive(
+            &base,
+            &on_tier("m-plain", tok(1000, 100, 0, 0, 0), key, "flex"),
+        );
+        approx(plain.unwrap().cost, 1000.0 * 1e-6 + 100.0 * 2e-6);
+        // A tier the table names only above a threshold still prices a request above it.
+        approx(
+            derive(
+                &table(),
+                &on_tier("m-tier", tok(250_000, 0, 0, 0, 0), key, "priority"),
+            )
+            .unwrap()
+            .cost,
+            250_000.0 * 9e-6,
+        );
+    }
+
+    #[test]
+    fn a_span_answered_under_an_unknown_name_is_priced_by_the_model_it_asked_for() {
+        let t = table();
+        // A self-hosted server answers as `local-weights-a7`; the request asked for `m-plain`.
+        let mut s = span("local-weights-a7", tok(1000, 100, 0, 0, 0));
+        assert!(derive(&t, &s).is_none(), "neither name is known yet");
+        s.raw_attributes.insert(
+            "gen_ai.request.model".into(),
+            Value::String("m-plain".into()),
+        );
+        let d = derive(&t, &s).unwrap();
+        assert_eq!(d.model, "m-plain");
+        approx(d.cost, 1000.0 * 1e-6 + 100.0 * 2e-6);
+        // The model that answered wins when the table knows it.
+        let mut known = span("gpt-4o", tok(1000, 100, 0, 0, 0));
+        known.raw_attributes.insert(
+            "gen_ai.request.model".into(),
+            Value::String("m-plain".into()),
+        );
+        assert_eq!(derive(&t, &known).unwrap().model, "gpt-4o");
+        // Two instrumentations naming the request differently: the first the table knows.
+        let mut both = span("local-weights-a7", tok(1000, 100, 0, 0, 0));
+        both.raw_attributes.insert(
+            "gen_ai.request.model".into(),
+            Value::String("an-alias-of-nothing".into()),
+        );
+        both.raw_attributes
+            .insert("llm.model_name".into(), Value::String("m-plain".into()));
+        assert_eq!(derive(&t, &both).unwrap().model, "m-plain");
+    }
+
+    #[test]
+    fn the_tier_a_response_ran_on_wins_over_the_one_its_request_asked_for() {
+        let attrs = |pairs: &[(&str, &str)]| -> BTreeMap<String, Value> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), Value::String(v.to_string())))
+                .collect()
+        };
+        // `auto` asks; the response says what was given.
+        assert_eq!(
+            service_tier(&attrs(&[
+                ("openai.request.service_tier", "auto"),
+                ("openai.response.service_tier", "flex")
+            ])),
+            ServiceTier::Flex
+        );
+        // Asked for priority, given default: standard.
+        assert_eq!(
+            service_tier(&attrs(&[
+                ("openai.request.service_tier", "priority"),
+                ("openai.response.service_tier", "default")
+            ])),
+            ServiceTier::Standard
+        );
+        assert_eq!(
+            service_tier(&attrs(&[(
+                "gen_ai.openai.request.service_tier",
+                "Priority"
+            )])),
+            ServiceTier::Priority
+        );
+        assert_eq!(service_tier(&attrs(&[])), ServiceTier::Standard);
+    }
+
+    #[test]
+    fn the_baseline_prices_openai_s_flex_and_priority_tiers() {
+        let t = PriceTable::baseline();
+        let (_, p) = t.lookup("gpt-5").unwrap();
+        let rates = |tier| p.for_tier(tier).base_rates();
+        let (input, output) = rates(ServiceTier::Standard);
+        assert_eq!(rates(ServiceTier::Flex), (input / 2.0, output / 2.0));
+        assert_eq!(rates(ServiceTier::Batch), (input / 2.0, output / 2.0));
+        assert_eq!(rates(ServiceTier::Priority), (input * 2.0, output * 2.0));
     }
 
     // ── never overwrite, never guess ──────────────────────────────────────────────────────────

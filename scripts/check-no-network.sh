@@ -3,8 +3,9 @@
 # resolved dependency graph and the source, so it doesn't rest on a promise in a README.
 #
 #   scripts/check-no-network.sh             check the default build (CI runs this)
-#   scripts/check-no-network.sh --selftest  prove the check can fail: the opt-in `judge`
-#                                           build MUST be flagged (it carries reqwest + rustls)
+#   scripts/check-no-network.sh --selftest  prove the check can fail: the opt-in `judge`,
+#                                           `webhook` and `objstore` builds MUST be flagged
+#                                           (reqwest + rustls)
 #
 # Two checks, because neither alone is enough:
 #
@@ -18,8 +19,10 @@
 # 2. Nothing in src/ constructs an outbound connection through what the default graph does
 #    carry: std/tokio sockets, a tonic Channel/Endpoint, or a hyper client.
 #
-# The `judge` feature is the only sanctioned outbound path (BYO-key LLM judge); it is off by
-# default and adds reqwest + rustls, which is exactly what --selftest asserts check 1 sees.
+# The `judge` (BYO-key LLM judge), `webhook` (monitor alerts) and `objstore` (export to a bucket)
+# features are the only sanctioned outbound paths; all are off by default, all go through
+# src/egress.rs, and each adds reqwest + rustls, which is exactly what --selftest asserts check 1
+# sees.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -46,13 +49,17 @@ graph_hits() { # $@: extra cargo tree args. Fails loudly if the graph can't be r
 outbound='TcpStream::connect|UdpSocket::|transport::Channel|Endpoint::(from|new|try_from)|hyper_util::client|hyper::client|lookup_host'
 
 if [[ "${1:-}" == "--selftest" ]]; then
-  hits="$(graph_hits --features judge)"
-  if [[ -z "$hits" ]]; then
-    echo "::error::selftest: the judge build carries reqwest + rustls, but the graph check saw" \
-         "nothing. The check cannot fail, so it proves nothing."
-    exit 1
-  fi
-  echo "OK — selftest: the graph check flags the judge build:" $hits
+  # Every opt-in network feature must be flagged: `judge` (the LLM-as-judge backend),
+  # `webhook` (monitor alerts) and `objstore` (export to a bucket).
+  for feature in judge webhook objstore; do
+    hits="$(graph_hits --features "$feature")"
+    if [[ -z "$hits" ]]; then
+      echo "::error::selftest: the $feature build carries reqwest + rustls, but the graph check" \
+           "saw nothing. The check cannot fail, so it proves nothing."
+      exit 1
+    fi
+    echo "OK — selftest: the graph check flags the $feature build:" $hits
+  done
   exit 0
 fi
 

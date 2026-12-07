@@ -348,6 +348,11 @@ pub struct Score {
     /// format stays backward/forward-compatible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agg_stats: Option<AggStats>,
+    /// Who gave a human label: the reviewer named in `evald review`, `POST /v1/review/labels`,
+    /// or an annotation's `metadata.reviewer`. `eval calibrate` keeps one label per reviewer
+    /// and measures how well reviewers agree. Optional + defaulted, like `agg_stats`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<String>,
     pub ts_unix_nano: u64,
 }
 
@@ -461,6 +466,7 @@ mod tests {
     #[test]
     fn score_with_agg_stats_round_trips_exactly() {
         let s = Score {
+            reviewer: None,
             id: "x".into(),
             target: ScoreTarget::Run("r1".into()),
             name: "exact_match".into(),

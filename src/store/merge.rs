@@ -142,6 +142,9 @@ struct Candidate {
     seqno_hi: u64,
     /// Carried through a merge: the output names every input's price tables.
     price_tables: Vec<String>,
+    /// The blocks this one replaced, if it is a merge: carried into the output's own list, so
+    /// a merge of a merge still names every block it replaces.
+    merged_from: Vec<String>,
 }
 
 /// Where a block sits in the time-partitioned tree.
@@ -234,6 +237,7 @@ fn candidates(data_dir: &Path, rels: &[String]) -> io::Result<Vec<Candidate>> {
             seqno_lo: prov.seqno_lo,
             seqno_hi: prov.seqno_hi,
             price_tables: prov.price_tables,
+            merged_from: prov.merged_from,
         });
     }
     Ok(out)
@@ -425,7 +429,20 @@ fn merge_chunk(
     fs::create_dir_all(&abs_dir)?;
     let tmp_path = abs_dir.join(format!("{stem}.parquet.tmp"));
     let abs_out = data_dir.join(&out_rel);
-    let merged_from: Vec<String> = chunk.iter().map(|c| c.rel.clone()).collect();
+    // Each input, and every block an input itself replaced: a mirror that never saw the
+    // intermediate merge (the fleet uploader, `evald export`) still learns which of the files
+    // it holds this block replaces. A list a merge left without its ancestry is extended no
+    // further than what it names.
+    let mut merged_from: Vec<String> = Vec::new();
+    let mut named: BTreeSet<&str> = BTreeSet::new();
+    for rel in chunk
+        .iter()
+        .flat_map(|c| std::iter::once(&c.rel).chain(c.merged_from.iter()))
+    {
+        if named.insert(rel) {
+            merged_from.push(rel.clone());
+        }
+    }
     let mut price_tables: Vec<String> = chunk
         .iter()
         .flat_map(|c| c.price_tables.iter().cloned())
@@ -723,6 +740,7 @@ mod tests {
             seqno_lo: seqno,
             seqno_hi: seqno,
             price_tables: Vec::new(),
+            merged_from: Vec::new(),
         }
     }
 

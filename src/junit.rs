@@ -252,6 +252,24 @@ pub fn error_suite(name: &str, classname: &str, message: &str, time_secs: f64) -
     }
 }
 
+/// A command that had nothing to judge (`eval compare previous` on an eval's first run): one
+/// skipped case saying why.
+pub fn skipped_suite(name: &str, classname: &str, message: &str) -> Suite {
+    Suite {
+        name: name.to_string(),
+        classname: classname.to_string(),
+        time_secs: 0.0,
+        properties: vec![],
+        cases: vec![Case {
+            name: "compare".to_string(),
+            outcome: Outcome::Skipped {
+                message: message.to_string(),
+            },
+            output: None,
+        }],
+    }
+}
+
 fn first_line(s: &str) -> String {
     s.lines().next().unwrap_or("").to_string()
 }
@@ -267,10 +285,24 @@ pub fn from_run(report: &RunReport) -> Suite {
                 .threshold
                 .map(|t| format!("{t:.3}"))
                 .unwrap_or_else(|| "none".to_string());
-            let numbers = format!(
-                "mean={:.3} pass_rate={:.3} scored={} skipped={} threshold={threshold}",
-                a.mean, a.pass_rate, a.scored, a.skipped
-            );
+            let numbers = match &a.labels {
+                // A categorical judge: its counts per label, never a mean.
+                Some(labels) => format!(
+                    "labels={} labelled_share={:.3} scored={} skipped={}",
+                    labels
+                        .iter()
+                        .map(|(l, n)| format!("{l}:{n}"))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    a.pass_rate,
+                    a.scored,
+                    a.skipped
+                ),
+                None => format!(
+                    "mean={:.3} pass_rate={:.3} scored={} skipped={} threshold={threshold}",
+                    a.mean, a.pass_rate, a.scored, a.skipped
+                ),
+            };
             let outcome = if a.scored == 0 {
                 Outcome::Skipped {
                     message: "no items scored (every item was skipped)".to_string(),
@@ -314,6 +346,7 @@ pub fn from_compare(
     significance: bool,
     alpha: f64,
     fail_on_regression: bool,
+    same_dataset: bool,
 ) -> Suite {
     let cell = |v: Option<f64>| v.map(|x| format!("{x:.3}")).unwrap_or_else(|| "-".into());
     let cases = report
@@ -420,6 +453,28 @@ pub fn from_compare(
             });
         }
     }
+    // `--same-dataset`: one case, failing as the gate does.
+    if same_dataset {
+        let outcome = match &report.dataset_change {
+            None => Outcome::Pass,
+            Some(d) => Outcome::Fail {
+                kind: "DatasetChanged",
+                message: "the runs were scored on different test cases".into(),
+                detail: format!(
+                    "a: {} item(s), cases {}; b: {} item(s), cases {}",
+                    d.items_a.map_or("?".into(), |n| n.to_string()),
+                    d.cases_a,
+                    d.items_b.map_or("?".into(), |n| n.to_string()),
+                    d.cases_b
+                ),
+            },
+        };
+        cases.push(Case {
+            name: "same test cases".into(),
+            outcome,
+            output: None,
+        });
+    }
     let mut properties = vec![
         ("run_a".into(), report.run_a.clone()),
         ("run_b".into(), report.run_b.clone()),
@@ -427,6 +482,7 @@ pub fn from_compare(
         ("significance".into(), significance.to_string()),
         ("alpha".into(), format!("{alpha}")),
         ("fail_on_regression".into(), fail_on_regression.to_string()),
+        ("same_dataset".into(), same_dataset.to_string()),
     ];
     if let Some(margin) = report.margin {
         properties.push(("non_inferior_margin".into(), format!("{margin}")));
@@ -513,6 +569,7 @@ mod tests {
             skipped: 0,
             threshold,
             threshold_met: met,
+            labels: None,
         }
     }
 
@@ -655,8 +712,10 @@ mod tests {
         CompareReport {
             run_a: "good".into(),
             run_b: "bad".into(),
+            facet: None,
             rows,
             judge_changes: Vec::new(),
+            dataset_change: None,
             replay_a: None,
             replay_b: None,
             margin: None,
@@ -672,7 +731,7 @@ mod tests {
             Some(0.7),
             Some(welch(0.0123, -0.3, -0.1)),
         )]);
-        let xml = render(&from_compare(&rep, 0.0, true, 0.05, true));
+        let xml = render(&from_compare(&rep, 0.0, true, 0.05, true, false));
         assert!(xml.contains(
             "<failure message=\"exact_match: 0.900 -&gt; 0.700 (delta -0.200) is beyond the tolerance 0.000\" type=\"Regression\">run_a=0.900 run_b=0.700 delta=-0.200 n_a=100 n_b=100 p=0.0123 ci=95%[-0.300,-0.100] significant test=welch</failure>"
         ), "{xml}");
@@ -701,16 +760,42 @@ mod tests {
             row("only_a", Some(0.5), None, None),
         ]);
         // Significance mode: the noisy drop is forgiven, the significant one gates.
-        let xml = render(&from_compare(&rep, 0.0, true, 0.05, true));
+        let xml = render(&from_compare(&rep, 0.0, true, 0.05, true, false));
         assert_eq!(counts(&xml), (5, 1, 0, 2));
         assert!(xml.contains("proven within sampling noise"));
         // Raw-delta mode: both drops gate.
-        let xml = render(&from_compare(&rep, 0.0, false, 0.05, true));
+        let xml = render(&from_compare(&rep, 0.0, false, 0.05, true, false));
         assert_eq!(counts(&xml), (5, 2, 0, 2));
         // No --fail-on-regression: nothing fails, and the note says why.
-        let xml = render(&from_compare(&rep, 0.0, false, 0.05, false));
+        let xml = render(&from_compare(&rep, 0.0, false, 0.05, false, false));
         assert_eq!(counts(&xml), (5, 0, 0, 2));
         assert!(xml.contains("not gated (--fail-on-regression is off)"));
+        assert_well_formed(&xml);
+    }
+
+    #[test]
+    fn the_same_dataset_gate_is_a_case_that_fails_with_it() {
+        let mut rep = compare(vec![row("same", Some(0.8), Some(0.8), None)]);
+        // Not asked for: no case, whatever the cases' hashes.
+        rep.dataset_change = Some(crate::eval::DatasetChange {
+            dataset_a: None,
+            dataset_b: None,
+            cases_a: "sha256:a".into(),
+            cases_b: "sha256:b".into(),
+            items_a: Some(2),
+            items_b: Some(3),
+        });
+        let xml = render(&from_compare(&rep, 0.0, false, 0.05, true, false));
+        assert_eq!(counts(&xml), (1, 0, 0, 0));
+        // Asked for: the exit code fails, and so does the report.
+        let xml = render(&from_compare(&rep, 0.0, false, 0.05, true, true));
+        assert_eq!(counts(&xml), (2, 1, 0, 0), "{xml}");
+        assert!(xml.contains("type=\"DatasetChanged\""));
+        assert!(xml.contains("<property name=\"same_dataset\" value=\"true\"/>"));
+        // The same cases: the gate's case passes.
+        rep.dataset_change = None;
+        let xml = render(&from_compare(&rep, 0.0, false, 0.05, true, true));
+        assert_eq!(counts(&xml), (2, 0, 0, 0));
         assert_well_formed(&xml);
     }
 

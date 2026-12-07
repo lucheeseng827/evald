@@ -1,0 +1,112 @@
+# evald for GitLab CI: run an offline eval, gate the job on it, publish the JUnit report, and
+# (opt-in) keep ONE merge-request note with the report, edited in place on every re-run.
+#
+#   include:
+#     - remote: https://raw.githubusercontent.com/lucheeseng827/evald/<tag>/ops/gitlab/evald.gitlab-ci.yml
+#
+#   evals:                          # merge requests: compare with the default branch's last run
+#     extends: .evald
+#     rules: [{ if: $CI_PIPELINE_SOURCE == "merge_request_event" }]
+#     variables:
+#       EVALD_CONFIG: evals/eval.yaml
+#       EVALD_VERSION: <tag>
+#       EVALD_SCRIPTS: https://raw.githubusercontent.com/lucheeseng827/evald/<tag>
+#       EVALD_COMPARE: previous
+#       EVALD_COMPARE_ARGS: --fail-on-regression --significance
+#       EVALD_COMMENT: "true"       # needs EVALD_GITLAB_TOKEN: a masked CI/CD variable holding a
+#                                   # project access token with the `api` scope
+#
+#   evals-baseline:                 # the default branch: the run merge requests compare with
+#     extends: .evald-baseline
+#     rules: [{ if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH }]
+#     variables:
+#       EVALD_CONFIG: evals/eval.yaml
+#       EVALD_VERSION: <tag>
+#       EVALD_SCRIPTS: https://raw.githubusercontent.com/lucheeseng827/evald/<tag>
+#
+# The job fails exactly when evald's gate does (exit 1), or when evald could not run (exit 2).
+# The eval stays offline: the merge-request note is the only call to the GitLab API, it runs after
+# the eval, and a note that cannot be posted never changes the verdict. The data directory is
+# cached under one key per default branch. The default branch writes it (`.evald-baseline`), and
+# merge requests only read it (`.evald`), so a merge request's run never becomes the baseline.
+#
+# The default branch's job never reads the cache (`policy: push`). Each run starts from an empty
+# data directory and writes a fresh one, holding only its own run: the one merge requests compare
+# with. Nothing written to the cache by anyone else survives the next default-branch pipeline.
+#
+# The cache is `unprotect: true`. GitLab keeps protected and unprotected branches' caches apart
+# by default, and a merge request's source branch is usually unprotected: without it, merge
+# requests would never see the baseline the protected default branch writes. That applies to this
+# one cache only. A Developer who edits a branch's CI configuration can write to it, as to any
+# unprotected cache. What they write is read by merge requests until the next default-branch
+# pipeline replaces it, and never carried forward, since that job does not read it. When a merge request
+# finds no baseline, its note opens with "skipped, nothing to compare with" rather than passing
+# silently.
+#
+# EVALD_SCRIPTS is required: the three helper scripts are downloaded from it and run with
+# EVALD_GITLAB_TOKEN in the job, so pin it to the same release tag as the include.
+
+.evald:
+  image: debian:bookworm-slim
+  variables:
+    EVALD_CONFIG: ""              # required: the eval or suite YAML
+    EVALD_COMMAND: eval           # eval (evald eval run) or suite (evald suite run)
+    EVALD_VERSION: latest         # the evald release; pin it for a gate that does not move
+    EVALD_DATA_DIR: .evald-data   # the cache below follows it
+    EVALD_JUNIT: evald-junit.xml  # the JUnit report below follows it
+    EVALD_ARGS: ""                # extra arguments, split on whitespace
+    EVALD_COMPARE: ""             # `previous` or a run id; empty: no comparison
+    EVALD_COMPARE_ARGS: ""        # gates for the comparison
+    EVALD_COMMENT: "false"        # "true": one merge-request note, edited on re-runs
+    EVALD_COMMENT_KEY: ""         # one note per key, for several evald jobs in one pipeline
+    EVALD_SCRIPTS: ""             # required: https://raw.githubusercontent.com/lucheeseng827/evald/<tag>
+  cache:
+    - key: evald-data-$CI_DEFAULT_BRANCH
+      paths: ["$EVALD_DATA_DIR/"]
+      policy: pull
+      unprotect: true
+  script:
+    - |
+      if [ -z "$EVALD_SCRIPTS" ]; then
+        echo "evald: set EVALD_SCRIPTS to a release tag's scripts, e.g. https://raw.githubusercontent.com/lucheeseng827/evald/<tag>; they run with this job's token" >&2
+        exit 2
+      fi
+    - apt-get update -qq >/dev/null && apt-get install -y -qq --no-install-recommends bash ca-certificates curl jq >/dev/null
+    - mkdir -p .evald-ci/bin
+    - for f in install.sh evald-ci.sh pr-comment.sh; do curl -fsSL "$EVALD_SCRIPTS/$f" -o ".evald-ci/$f"; done
+    - EVALD_INSTALL_DIR="$PWD/.evald-ci/bin" sh .evald-ci/install.sh
+    - export PATH="$PWD/.evald-ci/bin:$PATH"
+    - >-
+      COMMAND="$EVALD_COMMAND" CONFIG="$EVALD_CONFIG" DATA_DIR="$EVALD_DATA_DIR"
+      JUNIT="$EVALD_JUNIT" ARGS="$EVALD_ARGS" COMPARE="$EVALD_COMPARE"
+      COMPARE_ARGS="$EVALD_COMPARE_ARGS" EVALD_CI_DIR="$PWD/.evald-ci" EVALD_CI_LINK="$CI_JOB_URL"
+      bash .evald-ci/evald-ci.sh
+    - |
+      if [ "$EVALD_COMMENT" = "true" ]; then
+        bash .evald-ci/pr-comment.sh gitlab .evald-ci/evald-comment.md \
+          || echo "evald: the merge-request note was not posted; the gate is unaffected"
+      fi
+    - cat .evald-ci/evald-comment.md
+    - exit "$(cat .evald-ci/evald-exit-code)"
+  artifacts:
+    when: always
+    expose_as: evald report
+    paths:
+      - .evald-ci/evald-comment.md
+      - .evald-ci/evald-report.json
+      - .evald-ci/evald-report.md
+      - .evald-ci/evald-compare.json
+      - .evald-ci/evald-compare.md
+    reports:
+      junit: "$EVALD_JUNIT"
+
+# The default branch's job: the same, and it writes the cached data directory merge requests read.
+# It never reads it (`push`, not `pull-push`): the baseline is always this job's own fresh run,
+# so nothing planted in the shared cache is carried forward. It does not compare with anything.
+.evald-baseline:
+  extends: .evald
+  cache:
+    - key: evald-data-$CI_DEFAULT_BRANCH
+      paths: ["$EVALD_DATA_DIR/"]
+      policy: push
+      unprotect: true

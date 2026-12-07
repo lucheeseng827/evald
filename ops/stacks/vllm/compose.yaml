@@ -1,4 +1,5 @@
-# evald + vLLM + an OpenTelemetry Collector + Prometheus + Grafana, on one GPU host.
+# evald + vLLM + the GPUs' exporter + an OpenTelemetry Collector + Prometheus + Grafana, on one
+# GPU host.
 #
 #   docker compose up -d --build        # needs an NVIDIA GPU and the container toolkit
 #   open http://localhost:3000/d/evald-vllm   (Grafana)   http://localhost:4320/   (evald)
@@ -6,7 +7,9 @@
 # Apps send OTLP to the collector (localhost:4317 gRPC, :4318 HTTP), which forwards to evald;
 # vLLM sends its request spans there too. Propagate `traceparent` on the app's calls to vLLM
 # (localhost:8000/v1) and vLLM's spans land under the app's: docs/INFERENCE-SERVERS.md.
-# Prometheus scrapes evald and vLLM, and the board puts the two side by side.
+# The collector also scrapes vLLM's and the GPUs' metrics into evald, which keeps them by the
+# minute beside the spans (`evald latency --server-state`). Prometheus scrapes evald and vLLM,
+# and the board puts the two side by side.
 #
 # evald is built from this checkout with the judge backend, so `eval run` and online evals
 # can use the served model as a judge. Everything is published on 127.0.0.1 only.
@@ -36,8 +39,21 @@ services:
       - otel-collector
     restart: unless-stopped
 
+  # The GPUs' metrics (utilisation, the graphics engine's busy share, memory, power), scraped by
+  # the collector. SYS_ADMIN lets it read the profiling fields (DCGM_FI_PROF_*).
+  dcgm-exporter:
+    image: nvcr.io/nvidia/k8s/dcgm-exporter:${DCGM_EXPORTER_VERSION:-4.9.0}
+    cap_add: [SYS_ADMIN]
+    deploy:
+      resources:
+        reservations:
+          devices: [{ driver: nvidia, count: all, capabilities: [gpu] }]
+    restart: unless-stopped
+
+  # The contrib distribution: the Prometheus receiver and the filter processor are not in the
+  # core one.
   otel-collector:
-    image: docker.io/otel/opentelemetry-collector:${OTELCOL_VERSION:-0.163.2}
+    image: docker.io/otel/opentelemetry-collector-contrib:${OTELCOL_VERSION:-0.163.2}
     command: ["--config=/etc/otelcol/config.yaml"]
     volumes:
       - ./otel-collector.yaml:/etc/otelcol/config.yaml:ro

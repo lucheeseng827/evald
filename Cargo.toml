@@ -9,7 +9,7 @@ panic = "unwind"
 
 [package]
 name = "evald"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "evald — embedded OTel-native trace + eval store for LLM apps (single binary). PoC: OTLP/HTTP receiver."
@@ -67,7 +67,7 @@ tower-http = { version = "0.7", features = ["decompression-gzip"] }             
 # the `TraceServiceServer` we mount on :4317 for OTLP/gRPC ingest — alongside the prost
 # messages the HTTP path decodes directly. `trace` gates the trace/collector-trace modules;
 # `with-serde` adds the OTLP-JSON (de)serializers so the JSON path reuses the same types.
-opentelemetry-proto = { version = "0.32", default-features = false, features = ["gen-tonic", "trace", "logs", "with-serde"] }
+opentelemetry-proto = { version = "0.32", default-features = false, features = ["gen-tonic", "trace", "logs", "metrics", "with-serde"] }
 prost = "0.14"                                       # decode/encode OTLP protobuf bodies (matches otel-proto ^0.14)
 # OTLP/gRPC 4317 receiver: the tonic server that hosts the generated `TraceServiceServer`.
 # `default-features = false` drops the client `channel` and all TLS (a local plaintext h2c
@@ -100,14 +100,13 @@ uuid = { version = "1", features = ["v4"] }          # score ids when the caller
 
 # Free-space probe for the disk guardrail (`statvfs`), used by src/disk.rs. NOT a new crate
 # in the build: DataFusion already pulls libc into the release tree, so this only makes an
-# existing dependency direct. `rustix` would give a safe wrapper but reaches the tree solely
-# through `tempfile` (a dev-dependency), so taking it WOULD add a crate to the shipped
-# binary — hence libc plus one contained `unsafe`. std has no stable free-space API.
+# existing dependency direct. std has no stable free-space API.
 libc = "0.2"
 
 # Optional bearer-token auth for `evald serve` on a public network (src/auth.rs). Tokens are
 # matched by SHA-256 digest (fixed-length compare, never logged). Pure-Rust → clean static musl.
 sha2 = "0.10"
+hmac = "0.12"                                        # monitor webhooks are signed (HMAC-SHA256)
 
 # Eval runner (PoC step 6)
 serde_yaml = "0.9"                                   # eval run config (dataset + evaluators + thresholds)
@@ -136,6 +135,7 @@ rust-embed = "8"                                     # embed frontend/ into the 
 # the default build stays pure-Rust / air-gapped / no-phone-home. rustls-tls (not native OpenSSL)
 # keeps the static-musl build clean; the key is BYO from the environment at call time.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"], optional = true }
+bytes = "1"                                          # a request body shared between an export's tries (already in the tree through hyper)
 
 # --- PLANNED dependencies (later phases; intentionally NOT active yet) ------------
 # Activate per PLAN.md §3. Left commented so the scaffold builds fast and the root
@@ -157,6 +157,14 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # semantic = ["dep:usearch"]   # Tier-2 HNSW semantic search; gated (C++ core, musl care); deferred to v0.3
 # # usearch = { version = "...", optional = true }
 
+# The local export target's file operations (src/export.rs `TargetDir`): `openat` with
+# O_NOFOLLOW from a descriptor held on the target, `mkdirat`, `renameat`, `unlinkat`, so no
+# path is ever checked and then used. NOT a new crate in the build: DataFusion's `tempfile`
+# already brings rustix 1 into the release tree on unix, so this only makes it direct. Unix
+# only, as `openat` is; elsewhere the export checks each path for links before using it.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "fs"] }
+
 [features]
 default = []
 # Tier-3 LLM-as-judge over a real provider (Anthropic / OpenAI), BYO-key from the environment.
@@ -164,15 +172,23 @@ default = []
 # rail prompts, score parsing, and the local judge cache are in the default build (mockable);
 # only the HTTP backend is gated here.
 judge = ["dep:reqwest"]
+# Monitor webhooks (`serve --monitors`): the HTTP client that delivers a firing or resolved
+# alert, through the same egress door as the judge. Off by default for the same reason: without
+# it, monitors still evaluate, record and log, and the build makes no outbound call.
+webhook = ["dep:reqwest"]
+# `evald export` and `serve --export-to` to S3, S3-compatible stores and GCS: requests signed
+# with AWS Signature V4 (or its GCS HMAC form) on `sha2` + `hmac`, sent through the same egress
+# door. Off by default: without it, export writes to `file://` only and the build makes no call.
+objstore = ["dep:reqwest"]
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }    # ServiceExt::oneshot — drive the router in tests, no socket
 tempfile = "3"                                       # isolated WAL dirs for store/recovery tests
+schemars = "1"                                       # generates docs/schemas/{eval,suite}-config.schema.json from the config types (derived under cfg(test) only)
 rcgen = "0.14"                                       # throwaway TLS certificates for the judge client tests (a key file would trip the mirror's key scan)
 flate2 = "1"                                         # gzip a body to test the decompressed-size limit
 h2 = "0.4"                                           # a raw gRPC client: tonic's own is compiled out
 http = "1"
-bytes = "1"
 serde_json = "1"                                     # parse `evald query` JSON output in tests/crash_recovery.rs
 # tests/crash_recovery.rs spawns the real `evald` binary, kill-9s it mid-ingest/compaction,
 # and verifies durability across a true process boundary (PLAN.md §1.3 / §6). It uses only the

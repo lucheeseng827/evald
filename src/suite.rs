@@ -18,6 +18,7 @@ use serde::Deserialize;
 use crate::eval::{load_config, load_dataset, resolve_relative, run_eval};
 
 /// A declarative suite (`evald suite run <suite.yaml>`).
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Deserialize)]
 pub struct SuiteConfig {
     #[serde(default)]
@@ -37,6 +38,7 @@ pub struct SuiteConfig {
 }
 
 /// One suite case: a reference to an eval config.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Deserialize)]
 pub struct SuiteCase {
     #[serde(default)]

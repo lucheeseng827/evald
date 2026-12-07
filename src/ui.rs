@@ -18,7 +18,7 @@
 //!
 //! The fallback is for a **browser**: only `GET` / `HEAD`, and never under `/v1/`. Anything else
 //! is a 404 that names the request. Answering it with the app shell would tell an OTLP exporter
-//! pointed at a signal evald does not take (`POST /v1/metrics`), or an API client with a typo in
+//! pointed at a signal evald does not take (`POST /v1/profiles`), or an API client with a typo in
 //! the path, that its request succeeded.
 
 use axum::http::{header, Method, StatusCode, Uri};
@@ -168,6 +168,13 @@ mod tests {
             "/v1/spans",
             "/v1/scores",
             "/v1/sql",
+            "/v1/review/queue",
+            "/v1/review/labels",
+            "/v1/sessions",
+            "/v1/datasets",
+            "/v1/queries",
+            "/v1/eval/runs",
+            "/v1/eval/compare",
         ] {
             assert!(
                 js.contains(marker),
@@ -244,7 +251,7 @@ mod tests {
         // An exporter sending a signal evald does not take, or an API path that does not
         // exist, must not read as accepted.
         for (method, path) in [
-            (Method::POST, "/v1/metrics"),
+            (Method::POST, "/v1/profiles"),
             (Method::POST, "/"),
             (Method::PUT, "/some/spa/route"),
             (Method::GET, "/v1/no-such-endpoint"),

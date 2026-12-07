@@ -157,6 +157,11 @@ pub struct StoreConfig {
     pub usage: crate::usage::UsageConfig,
     /// What the OTLP logs door keeps ([`crate::logs`]): recognised records by default.
     pub logs: crate::logs::LogsPolicy,
+    /// The LLM-serving metrics store ([`crate::mstore`]). `None` — the library default, and
+    /// what one-shot commands get — leaves `metrics/` alone; `evald serve` turns it on. It
+    /// needs on-disk format 2: on a format-1 directory it stays off, and the metrics doors say
+    /// to run `evald migrate`.
+    pub metrics: Option<crate::mstore::MetricsConfig>,
 }
 
 impl Default for StoreConfig {
@@ -214,6 +219,7 @@ impl Default for StoreConfig {
             merge: MergePolicy::default(),
             usage: crate::usage::UsageConfig::default(),
             logs: crate::logs::LogsPolicy::default(),
+            metrics: None,
         }
     }
 }
@@ -304,6 +310,10 @@ pub struct Store {
     /// Calls recently stored, so a second copy of one (the same call sent on two signals) is
     /// dropped at ingest ([`crate::calls`]).
     calls: Arc<crate::calls::CallLedger>,
+    /// The metrics store, when `serve` turned it on and the directory is format 2.
+    metrics: Option<crate::mstore::MetricsStore>,
+    /// Why the metrics store is off although it was asked for (a format-1 directory).
+    metrics_off: Option<Arc<str>>,
 }
 
 /// A point-in-time snapshot of the ingest pipeline's load, for `GET /v1/stats` — the
@@ -403,6 +413,30 @@ impl Store {
         // Sweep Parquet files not referenced by the index (orphans from a crashed flush,
         // and leftover *.tmp). The index is the source of truth for committed blocks.
         sweep_orphans(data_dir, &blocks_dir, &index)?;
+
+        // The metrics store, when asked for and the directory can hold it. Off on format 1
+        // until `evald migrate`: opening never migrates (docs/FORMAT.md).
+        let (metrics, metrics_off) = match config.metrics.clone() {
+            None => (None, None),
+            Some(_) if format.format < format::METRICS_FORMAT => {
+                let why = format!(
+                    "the metrics store needs on-disk format {}; {} is format {}. Run `evald \
+                     migrate --data-dir {}` (it adds metrics/ and rewrites nothing)",
+                    format::METRICS_FORMAT,
+                    data_dir.display(),
+                    format.format,
+                    data_dir.display()
+                );
+                tracing::warn!("{why}");
+                (None, Some(Arc::from(why.as_str())))
+            }
+            Some(cfg) => {
+                let m = crate::mstore::MetricsStore::open(data_dir, cfg)?;
+                m.spawn_closer();
+                m.spawn_maintainer();
+                (Some(m), None)
+            }
+        };
 
         let wal = Wal::open(&wal_dir, active_seqno_val)?;
         let hot = Arc::new(RwLock::new(hot));
@@ -529,7 +563,32 @@ impl Store {
             logs_policy: config.logs,
             calls: Arc::new(crate::calls::CallLedger::default()),
             online: Arc::new(std::sync::OnceLock::new()),
+            metrics,
+            metrics_off,
         })
+    }
+
+    /// The metrics store, when it is on.
+    pub fn metrics_store(&self) -> Option<&crate::mstore::MetricsStore> {
+        self.metrics.as_ref()
+    }
+
+    /// Why the metrics store is off: it was not asked for (`None` from both this and
+    /// [`Store::metrics_store`]), or the directory is not yet format 2 (this says so).
+    pub fn metrics_off_reason(&self) -> Option<&str> {
+        self.metrics_off.as_deref()
+    }
+
+    /// The disk-floor refusal, if the floor is breached now. Unlike
+    /// [`Store::reject_if_disk_full`] it counts nothing as a refused span: the metrics doors
+    /// keep their own counts.
+    pub fn disk_floor_error(&self) -> Option<StoreError> {
+        self.disk_blocked
+            .load(Ordering::Relaxed)
+            .then(|| StoreError::DiskFull {
+                free_bytes: self.disk_free.load(Ordering::Relaxed),
+                min_free_bytes: self.disk_min_free_bytes,
+            })
     }
 
     /// Turn on online sampled evals for this store (and every clone of it). Once only: a
@@ -578,10 +637,29 @@ impl Store {
         self.prepare_for_storage(&mut spans);
         // The online judge sees what is stored (redacted, offloaded), and only once it is
         // durable; the pick is a hash per model call, the offer a `try_send`.
-        let picked = self.online().map(|o| o.pick(&spans));
-        self.append(spans).await?;
-        if let (Some(o), Some(picked)) = (self.online(), picked) {
-            o.offer(picked);
+        match self.online().map(|o| o.pick(&spans)) {
+            // Session notes must reach the session table whenever their batch is stored. The
+            // writer stores a batch it was handed even if this request is dropped while it
+            // waits (a client that timed out), so the wait and the recording run on a task of
+            // their own, which a dropped request does not cancel.
+            Some(picked @ crate::online::Picked::Sessions(_)) => {
+                let (store, online) = (self.clone(), self.online().cloned());
+                tokio::spawn(async move {
+                    let appended = store.append(spans).await;
+                    if let (Ok(()), Some(o)) = (&appended, online) {
+                        o.offer(picked);
+                    }
+                    appended
+                })
+                .await
+                .map_err(|_| StoreError::Closed)??;
+            }
+            picked => {
+                self.append(spans).await?;
+                if let (Some(o), Some(picked)) = (self.online(), picked) {
+                    o.offer(picked);
+                }
+            }
         }
         self.calls.remember(calls);
         if let Err(err) = self.put_scores(scores) {
@@ -795,6 +873,13 @@ impl Store {
         })
         .await
         .map_err(io::Error::other)?
+    }
+
+    /// Every committed cold block, by its path in the store: the index's set, which is what
+    /// queries read. An exporter that has the store open ships these and nothing else
+    /// ([`crate::export::export_to`]).
+    pub fn committed_block_paths(&self) -> io::Result<std::collections::BTreeSet<String>> {
+        Ok(self.index.all_block_paths()?.into_iter().collect())
     }
 
     /// The number of committed cold blocks (the index's count, never a directory scan).
@@ -2076,6 +2161,7 @@ mod tests {
                 ..MergePolicy::default()
             },
             logs: crate::logs::LogsPolicy::default(),
+            metrics: None,
         }
     }
 

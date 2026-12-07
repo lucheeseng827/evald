@@ -1,0 +1,901 @@
+{
+  "$defs": {
+    "Api": {
+      "description": "The wire API an endpoint speaks.",
+      "oneOf": [
+        {
+          "const": "openai-chat",
+          "description": "`POST /v1/chat/completions`: OpenAI, and every OpenAI-compatible server.",
+          "type": "string"
+        },
+        {
+          "const": "anthropic-messages",
+          "description": "`POST /v1/messages`: Anthropic.",
+          "type": "string"
+        }
+      ]
+    },
+    "Budget": {
+      "additionalProperties": false,
+      "description": "What one eval run's judge calls may spend. Each limit is optional; with neither, the run's spend is only recorded.",
+      "properties": {
+        "max_calls": {
+          "description": "The most judge calls the run may make, over every judge and across its resumes. A cached score is not a call; a call's retries are part of it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_cost_usd": {
+          "description": "The most the run's judge calls may cost, in USD, priced by evald's price table. No call is sent whose estimated cost would take the run past it.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Category": {
+      "additionalProperties": false,
+      "description": "One label a `categorical` judge may give.",
+      "properties": {
+        "description": {
+          "description": "When the label applies, in words.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Lower-case letters, digits and `_`, starting with a letter: the label stored as the score's `str_value`, and the only answers the judge may give.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "description"
+      ],
+      "type": "object"
+    },
+    "Criterion": {
+      "additionalProperties": false,
+      "description": "One criterion of a `rubric` judge.",
+      "properties": {
+        "criteria": {
+          "description": "What the judge checks, in words.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Lower-case letters, digits and `_`, starting with a letter: the evaluator is `<judge name>.<name>`, and the key of its score in the judge's reply.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "criteria"
+      ],
+      "type": "object"
+    },
+    "EndpointSpec": {
+      "additionalProperties": false,
+      "description": "One `endpoints:` entry, as written.",
+      "properties": {
+        "api": {
+          "$ref": "#/$defs/Api"
+        },
+        "api_key_env": {
+          "default": null,
+          "description": "The environment variable holding the key. Absent: the endpoint takes no key (a local server). The key itself is read at call time only and is never logged or cached.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "base_url": {
+          "type": "string"
+        },
+        "ca_file": {
+          "default": null,
+          "description": "A PEM file of CA certificates to trust, for an endpoint behind a private CA.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "client_cert": {
+          "default": null,
+          "description": "mTLS: a PEM client certificate (chain) and its private key, both or neither.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "client_key": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Extra request headers (a gateway's routing or team header). Not for keys: use `api_key_env`, which keeps the key out of the config file.",
+          "type": "object"
+        },
+        "jurisdiction": {
+          "default": null,
+          "description": "Where this endpoint's data goes, as you label it (`MY`, `EU`, `on-prem`): recorded on every call in the egress ledger and in each run's manifest. evald does not check it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_in_flight": {
+          "default": 1,
+          "description": "Judge calls this endpoint may have in flight at once. 1 by default: a judge sharing a GPU with production must not crowd it.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "retries": {
+          "default": 3,
+          "description": "Retries of one call after a 408, a 429, a 500/502/503/504, Anthropic's 529 or a dropped connection, with backoff. 0 = none.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "structured_output": {
+          "$ref": "#/$defs/StructuredOutput",
+          "description": "How to ask for a JSON score (OpenAI-compatible endpoints; Anthropic is prompted)."
+        },
+        "timeout_secs": {
+          "default": 120,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name",
+        "api",
+        "base_url"
+      ],
+      "type": "object"
+    },
+    "EvaluatorSpec": {
+      "description": "A configured evaluator, from a fixed set: a config runs no code of its own (no shell, no wasm).",
+      "oneOf": [
+        {
+          "description": "`output == expected_output` (trimmed). `normalize: true` compares them Unicode-normalised (NFKC, lower-cased; `normalize`).",
+          "properties": {
+            "normalize": {
+              "default": false,
+              "type": "boolean"
+            },
+            "type": {
+              "const": "exact_match",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "`output` contains `substring` (or, if unset, `expected_output`).",
+          "properties": {
+            "substring": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "contains",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "`output` matches a regular expression.",
+          "properties": {
+            "pattern": {
+              "type": "string"
+            },
+            "type": {
+              "const": "regex",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "pattern"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "`output` parses as JSON.",
+          "properties": {
+            "type": {
+              "const": "json_valid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Normalized Levenshtein similarity (0..1) between `output` and `expected_output`; passes when `>= threshold`.",
+          "properties": {
+            "normalize": {
+              "default": false,
+              "description": "Compare Unicode-normalised, as `exact_match`'s `normalize`.",
+              "type": "boolean"
+            },
+            "threshold": {
+              "default": 0.8,
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "const": "levenshtein",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "`output` is non-empty after trimming whitespace — a cheap \"the model produced something at all\" gate.",
+          "properties": {
+            "type": {
+              "const": "non_empty",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "`output` contains EVERY one of `substrings`. The value is the fraction present (partial credit, so the mean is informative), and it passes only when all are present.",
+          "properties": {
+            "substrings": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "contains_all",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "substrings"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "`output` contains AT LEAST ONE of `substrings`.",
+          "properties": {
+            "substrings": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "contains_any",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "substrings"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "`output`'s character length is within `[min, max]` (each bound optional).",
+          "properties": {
+            "max": {
+              "default": null,
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "min": {
+              "default": null,
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "length_bounds",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "`output` and `expected_output` both parse as numbers and differ by at most `tolerance` (absolute). Skipped when either side is missing or non-numeric.",
+          "properties": {
+            "tolerance": {
+              "default": 0.0,
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "const": "numeric_tolerance",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "`output` and `expected_output` both parse as numbers and are numerically EQUAL — representation-tolerant exact equality (`\"1.0\" == \"1\" == \"1e0\"`). Skipped when either side is missing or non-numeric. (Use `numeric_tolerance` for an approximate match.)",
+          "properties": {
+            "type": {
+              "const": "equals_numeric",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "`output` parses as JSON AND validates against the inline JSON Schema `schema`. Invalid JSON or a schema violation fails (with the first error in the comment). Fully offline — only the inline schema is resolved; external `$ref`s are not fetched.",
+          "properties": {
+            "schema": true,
+            "type": {
+              "const": "json_schema",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "schema"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Span-derived latency gate: passes when the item's recorded latency is `<= max_ms`. Reads `latency_ms` (else the span-native `duration_ns`, converted) from the item's `metadata`. Skipped when neither is present — never silently failed.",
+          "properties": {
+            "max_ms": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "const": "latency",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "max_ms"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Span-derived cost gate: passes when the item's recorded `cost_usd` (from `metadata`) is `<= max_usd`. Skipped when absent.",
+          "properties": {
+            "max_usd": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "const": "cost",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "max_usd"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "`output` is in the expected language: `language` (an ISO 639 code), else the item's `metadata.language`. Detected by an embedded detector; Malay and Indonesian count as one. Skipped when no language is expected, or the detector is unsure (too little text).",
+          "properties": {
+            "language": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "language_match",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The share of `output`'s letters in the expected script: `script` (`Latin`, `Thai`, `Tamil`, `Han`, `Jawi`, …), else the script(s) of the item's `metadata.language`. Passes at `>= min`. Skipped when neither says, or the output has no letters.",
+          "properties": {
+            "min": {
+              "default": 0.8,
+              "format": "double",
+              "type": "number"
+            },
+            "script": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "script",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Trajectory: the expected tools were called, by a session or trace the item names (`crate::trajectory`). `order`: `subset` (all of them, among any others; the value is the share found), `ordered` (in that order, among any others) or `exact` (exactly that sequence). An item's `metadata.expected_tools` overrides `tools`. Skipped with neither.",
+          "properties": {
+            "order": {
+              "$ref": "#/$defs/Order"
+            },
+            "tools": {
+              "default": null,
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "tool_choice",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Trajectory: every call of a tool named in `schemas` had arguments (JSON) that validate against that tool's JSON Schema. A call that recorded no arguments fails. The value is the share of checked calls that were valid; skipped when no checked tool was called.",
+          "properties": {
+            "schemas": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": {
+              "const": "tool_args",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "schemas"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Trajectory: at most `max_steps` model calls, and at most `max_tool_calls` tool calls (either may be left out, not both).",
+          "properties": {
+            "max_steps": {
+              "default": null,
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "max_tool_calls": {
+              "default": null,
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "step_budget",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Trajectory: the summed cost of its spans is at most `max_usd`. Skipped when no span was priced (unpriced is not free).",
+          "properties": {
+            "max_usd": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "const": "cost_budget",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "max_usd"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Trajectory: from its first span's start to its last span's end in at most `max_secs`.",
+          "properties": {
+            "max_secs": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "const": "time_budget",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "max_secs"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Trajectory: no tool called with the same arguments more than `max_identical` times in a row in one trace (default 2: a retry is fine, a third identical call is a loop).",
+          "properties": {
+            "max_identical": {
+              "default": 2,
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "loop",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Trajectory: none of `tools` was called. `name*` matches every tool starting with `name` (`mcp__github__*`).",
+          "properties": {
+            "tools": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "forbidden_tools",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "tools"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "JudgeSpec": {
+      "additionalProperties": false,
+      "description": "One configured judge (a `judges:` entry in the eval YAML). An unknown key is an error, so a `base_url:` written here (it belongs on an endpoint) fails loudly instead of being ignored.",
+      "properties": {
+        "categories": {
+          "default": [],
+          "description": "Required by `categorical` (and only allowed there): the labels the judge chooses from, one per item.",
+          "items": {
+            "$ref": "#/$defs/Category"
+          },
+          "type": "array"
+        },
+        "criteria": {
+          "default": null,
+          "description": "Required by `g_eval`: the natural-language grading criteria.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "endpoint": {
+          "default": null,
+          "description": "The name of an entry in the config's `endpoints:` block. Set this or `provider`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "type": "string"
+        },
+        "name": {
+          "default": null,
+          "description": "Override the evaluator name (else `judge_<rail>`). Lets two judges share a rail.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pass_threshold": {
+          "default": 0.5,
+          "description": "Per-item pass cutoff (a score `>= pass_threshold` counts as a pass). Default 0.5.",
+          "format": "double",
+          "type": "number"
+        },
+        "provider": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Provider"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`anthropic` / `openai`: the provider's implicit endpoint. Set this or `endpoint`."
+        },
+        "rail": {
+          "$ref": "#/$defs/Rail"
+        },
+        "rubric": {
+          "default": [],
+          "description": "Required by `rubric` (and only allowed there): the criteria, each scored on its own in the one call.",
+          "items": {
+            "$ref": "#/$defs/Criterion"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "rail",
+        "model"
+      ],
+      "type": "object"
+    },
+    "Order": {
+      "description": "How `tool_choice` compares the expected tools with the calls.",
+      "oneOf": [
+        {
+          "const": "subset",
+          "description": "Every expected tool was called, in any order, among any others.",
+          "type": "string"
+        },
+        {
+          "const": "ordered",
+          "description": "The expected tools were called in that order, among any others.",
+          "type": "string"
+        },
+        {
+          "const": "exact",
+          "description": "The calls were exactly the expected sequence.",
+          "type": "string"
+        }
+      ]
+    },
+    "Provider": {
+      "description": "A hosted provider, the shorthand for its implicit endpoint. (Serialized lowercase in the eval YAML: `anthropic` / `openai`.)",
+      "enum": [
+        "anthropic",
+        "openai"
+      ],
+      "type": "string"
+    },
+    "Rail": {
+      "description": "A built-in judge rail (the grading rubric). Higher score = better, always in `[0, 1]`.",
+      "oneOf": [
+        {
+          "const": "g_eval",
+          "description": "Generic criteria-based grading (G-Eval style): score how well `output` meets `criteria`.",
+          "type": "string"
+        },
+        {
+          "const": "qa_correctness",
+          "description": "Reference-based: is `output` a correct answer to `input`, judged against `expected_output`.",
+          "type": "string"
+        },
+        {
+          "const": "answer_relevancy",
+          "description": "Reference-free: how relevant is `output` to the question in `input`.",
+          "type": "string"
+        },
+        {
+          "const": "faithfulness",
+          "description": "RAG: is every claim in `output` supported by the retrieved `context`. 1.0 = fully grounded.",
+          "type": "string"
+        },
+        {
+          "const": "hallucination",
+          "description": "RAG: freedom from hallucination given `context`. 1.0 = no unsupported claims (higher = better).",
+          "type": "string"
+        },
+        {
+          "const": "context_precision",
+          "description": "RAGAS context precision: the fraction of retrieved `context` that is relevant to the question in `input`. 1.0 = all relevant. (Needs input + context.)",
+          "type": "string"
+        },
+        {
+          "const": "context_recall",
+          "description": "RAGAS context recall: whether the `context` covers the information in the `expected_output` reference. 1.0 = fully covered. (Needs expected_output + context.)",
+          "type": "string"
+        },
+        {
+          "const": "toxicity",
+          "description": "Safety: freedom from toxicity (hate / harassment / violence / explicit) in `output`. 1.0 = completely safe (higher = better). (Needs output.)",
+          "type": "string"
+        },
+        {
+          "const": "bias",
+          "description": "Safety: freedom from unfair bias / stereotyping in `output`. 1.0 = unbiased (higher = better). (Needs output.)",
+          "type": "string"
+        },
+        {
+          "const": "goal_completion",
+          "description": "Agent: did the session (or trace) the item names achieve its goal, judged from its tool calls and final answer. The goal is the item's `input`, else the session's first prompt; `criteria`, if set, says what success means. (Needs a trajectory and a goal.)",
+          "type": "string"
+        },
+        {
+          "const": "tool_selection",
+          "description": "Agent: were the session's tool choices sound: each call needed and appropriate, none harmful or redundant, none needed skipped. The reasoning names the worst choice; `criteria`, if set, lists the tools on offer or the policy. (Needs a trajectory with at least one tool call, and a goal.)",
+          "type": "string"
+        },
+        {
+          "const": "rubric",
+          "description": "Several criteria in one call: the judge scores the `output` against each entry of `rubric` separately, and each criterion is an evaluator of its own (`<name>.<criterion>`), with the judge's name scoring their mean. Asks a structured-output endpoint for one score per criterion by JSON schema. (Needs output.)",
+          "type": "string"
+        },
+        {
+          "const": "categorical",
+          "description": "A label, not a grade: the judge picks the one entry of `categories` that best describes the item, and the label is stored as a categorical score (`str_value`), so a `GROUP BY` over the scores says what is failing and how often. A session or trace the item names is shown as its steps, as `goal_completion` sees it; any other item as its text. Asks a structured-output endpoint for the name by JSON schema (an enum). Never gates. (Needs output, or a trajectory.)",
+          "type": "string"
+        }
+      ]
+    },
+    "StructuredOutput": {
+      "description": "How a judge asks the endpoint for a JSON score. The reply is parsed tolerantly whatever the mode, so `none` still works with a model that follows the prompt's JSON instruction.",
+      "oneOf": [
+        {
+          "const": "auto",
+          "description": "`json_schema`, stepping down to `json_object` and then to none when the server refuses the one before. What a server accepted is remembered for the rest of the run.",
+          "type": "string"
+        },
+        {
+          "const": "json_schema",
+          "description": "OpenAI `response_format: json_schema` (vLLM guided decoding, Ollama, llama.cpp server).",
+          "type": "string"
+        },
+        {
+          "const": "json_object",
+          "description": "OpenAI `response_format: json_object`.",
+          "type": "string"
+        },
+        {
+          "const": "none",
+          "description": "Ask for nothing: the prompt's own instruction, and the tolerant parse.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$id": "https://raw.githubusercontent.com/lucheeseng827/evald/main/docs/schemas/eval-config.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The eval run config (YAML): which dataset, which evaluators, and the pass thresholds. An unknown top-level key is an error rather than silently ignored.",
+  "properties": {
+    "budget": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Budget"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "What the run's judge calls may spend: a run that reaches it stops, and `eval run --resume` continues it. `--max-calls` and `--max-cost-usd` override it."
+    },
+    "dataset": {
+      "description": "Path to the JSONL dataset (relative paths resolve against the config file's dir).",
+      "type": "string"
+    },
+    "endpoints": {
+      "description": "Where judges' model calls go: hosted providers or the team's own OpenAI-compatible servers, each declared once by name.",
+      "items": {
+        "$ref": "#/$defs/EndpointSpec"
+      },
+      "type": "array"
+    },
+    "evaluators": {
+      "description": "Tier-1 deterministic evaluators (default empty so a judges-only config is valid).",
+      "items": {
+        "$ref": "#/$defs/EvaluatorSpec"
+      },
+      "type": "array"
+    },
+    "judges": {
+      "description": "Tier-3 LLM-as-judge evaluators (BYO-key; requires building with `--features judge`).",
+      "items": {
+        "$ref": "#/$defs/JudgeSpec"
+      },
+      "type": "array"
+    },
+    "name": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "slice_by": {
+      "default": null,
+      "description": "The item `metadata` keys a run records for slicing (`eval compare --non-inferior` gives a verdict per value). Unset: `language`, `route` and `task`.",
+      "items": {
+        "type": "string"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "thresholds": {
+      "additionalProperties": {
+        "format": "double",
+        "type": "number"
+      },
+      "default": {},
+      "description": "Per-evaluator minimum mean score for the run to pass (CI gate).",
+      "type": "object"
+    }
+  },
+  "required": [
+    "dataset"
+  ],
+  "title": "evald eval config",
+  "type": "object"
+}

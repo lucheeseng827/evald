@@ -1,5 +1,5 @@
-# Apps and vLLM send here; everything goes on to evald over OTLP/gRPC. Add exporters to fan out
-# to another backend as well.
+# Apps and vLLM send traces here, and the collector scrapes vLLM's and the GPUs' metrics;
+# everything goes on to evald over OTLP/gRPC. Add exporters to fan out to another backend as well.
 receivers:
   otlp:
     protocols:
@@ -7,9 +7,30 @@ receivers:
         endpoint: 0.0.0.0:4317
       http:
         endpoint: 0.0.0.0:4318
+  # vLLM's /metrics and the GPUs' (dcgm-exporter) every 15 s. evald keeps one-minute rollups of
+  # them beside the spans: the SQL `metrics` table, `evald latency --server-state`.
+  prometheus:
+    config:
+      scrape_configs:
+        - job_name: vllm
+          scrape_interval: 15s
+          static_configs:
+            - targets: ["vllm:8000"]
+        - job_name: dcgm
+          scrape_interval: 15s
+          static_configs:
+            - targets: ["dcgm-exporter:9400"]
 
 processors:
   batch: {}
+  # Only the serving and GPU series go on. vLLM's /metrics also carries ~51 Python and HTTP
+  # series, and each scrape adds `up` and `scrape_*`: evald would drop them (its allowlist) and
+  # count every one in evald_metric_points_total{outcome="not_allowed"}.
+  filter/serving:
+    error_mode: ignore
+    metrics:
+      metric:
+        - 'not (IsMatch(name, "^vllm:") or IsMatch(name, "^DCGM_FI_"))'
 
 exporters:
   otlp/evald:
@@ -29,4 +50,8 @@ service:
     logs:
       receivers: [otlp]
       processors: [batch]
+      exporters: [otlp/evald]
+    metrics:
+      receivers: [prometheus]
+      processors: [filter/serving, batch]
       exporters: [otlp/evald]

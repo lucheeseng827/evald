@@ -1,0 +1,67 @@
+{
+  "$defs": {
+    "SuiteCase": {
+      "description": "One suite case: a reference to an eval config.",
+      "properties": {
+        "config": {
+          "description": "Path to an eval config (dataset + evaluators + thresholds), relative to the suite file's dir.",
+          "type": "string"
+        },
+        "name": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "config"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://raw.githubusercontent.com/lucheeseng827/evald/main/docs/schemas/suite-config.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "A declarative suite (`evald suite run <suite.yaml>`).",
+  "properties": {
+    "cases": {
+      "description": "The eval-config cases that make up the suite.",
+      "items": {
+        "$ref": "#/$defs/SuiteCase"
+      },
+      "type": "array"
+    },
+    "min_pass": {
+      "default": 1.0,
+      "description": "Fraction of a case's repeats that must pass for the case to pass (`0.0`–`1.0`). Default `1.0`.",
+      "format": "double",
+      "type": "number"
+    },
+    "min_pass_rate": {
+      "default": 1.0,
+      "description": "Fraction of cases that must pass for the suite to pass (`0.0`–`1.0`). Default `1.0` (all).",
+      "format": "double",
+      "type": "number"
+    },
+    "name": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "repeat": {
+      "default": 1,
+      "description": "Run each case this many times. Default `1`. (>1 is meaningful for non-deterministic judges; for the deterministic Tier-1 scorers every repeat is identical.)",
+      "format": "uint",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "cases"
+  ],
+  "title": "evald suite config",
+  "type": "object"
+}

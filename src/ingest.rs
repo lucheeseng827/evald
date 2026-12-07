@@ -37,6 +37,9 @@ use axum::{
 use opentelemetry_proto::tonic::collector::logs::v1::{
     ExportLogsServiceRequest, ExportLogsServiceResponse,
 };
+use opentelemetry_proto::tonic::collector::metrics::v1::{
+    ExportMetricsPartialSuccess, ExportMetricsServiceRequest, ExportMetricsServiceResponse,
+};
 use opentelemetry_proto::tonic::collector::trace::v1::{
     ExportTraceServiceRequest, ExportTraceServiceResponse,
 };
@@ -92,6 +95,7 @@ fn build_router(store: Store, body_limit: usize, auth: Auth) -> Router {
     let router = Router::new()
         .route("/v1/traces", post(export_traces))
         .route("/v1/logs", post(export_logs))
+        .route("/v1/metrics", post(export_metrics))
         .route("/v1/spans", get(get_spans))
         .route("/v1/traces/{trace_id}", get(get_trace))
         .route("/v1/traces/{trace_id}/scores", get(get_trace_rollup))
@@ -100,6 +104,17 @@ fn build_router(store: Store, body_limit: usize, auth: Auth) -> Router {
         .route("/v1/scores", post(post_scores).get(get_scores))
         .route("/v1/scores/{id}", get(get_score_by_id))
         .route("/v1/span_annotations", post(post_span_annotations))
+        .route("/v1/review/queue", post(post_review_queue))
+        .route("/v1/review/labels", post(post_review_labels))
+        .route("/v1/datasets", get(list_datasets))
+        .route("/v1/eval/runs", get(list_eval_runs))
+        .route("/v1/eval/compare", get(eval_compare))
+        .route("/v1/queries", get(list_queries))
+        .route(
+            "/v1/queries/{name}",
+            axum::routing::put(put_query).delete(delete_query),
+        )
+        .route("/v1/datasets/{name}/items", post(post_dataset_items))
         .route("/v1/sql", post(post_sql))
         .route("/v1/stats", get(get_stats))
         .route("/v1/meta", get(get_meta))
@@ -126,7 +141,10 @@ fn build_router(store: Store, body_limit: usize, auth: Auth) -> Router {
         .layer(DefaultBodyLimit::max(body_limit))
         // Transparently inflate `Content-Encoding: gzip` request bodies (OTLP exporters
         // gzip by default) before the handler — and before the body limit — sees them.
-        .layer(RequestDecompressionLayer::new());
+        .layer(RequestDecompressionLayer::new())
+        // Cross-site writes are refused before a body is inflated or decoded. Inside the gate,
+        // so a request that carried a valid token is known to have done so.
+        .layer(axum::middleware::from_fn(refuse_cross_site_writes));
     // The bearer-token gate is the OUTERMOST layer (added last → runs first): an
     // unauthenticated request is rejected before we spend any work decompressing or decoding
     // its body, so the gate also blunts a decompression bomb from an anonymous client. The
@@ -169,12 +187,13 @@ fn probe_routes() -> Router<Store> {
 /// Auth middleware: when the gate is armed, require a valid `Authorization: Bearer <token>`
 /// on every request, else `401` with a `WWW-Authenticate: Bearer` challenge. Only installed
 /// when [`Auth::is_enabled`], so it never runs (nor allocates) in the default no-auth mode.
-async fn require_bearer(State(auth): State<Auth>, req: Request, next: Next) -> Response {
+async fn require_bearer(State(auth): State<Auth>, mut req: Request, next: Next) -> Response {
     let header = req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
     if auth.check(header) {
+        req.extensions_mut().insert(Authenticated);
         next.run(req).await
     } else {
         (
@@ -192,19 +211,37 @@ async fn require_bearer(State(auth): State<Auth>, req: Request, next: Next) -> R
 /// bearer-token [`Auth`] gate (a [`disabled`](Auth::disabled) gate leaves both listeners
 /// open, the default local posture). With `online_eval`, a sample of the model calls ingested
 /// is judged in the background ([`crate::online`]).
+/// What `serve` watches besides ingest: the online judge and the monitors, each off unless its
+/// file is given.
+#[derive(Debug, Default, Clone)]
+pub struct Watch {
+    /// `--online-eval`: judge a sample of what is ingested.
+    pub online_eval: Option<PathBuf>,
+    /// `--monitors`: SQL rules with a threshold ([`crate::monitor`]).
+    pub monitors: Option<PathBuf>,
+    /// `--export-to`: the cold tier exported on a schedule ([`crate::export::attach`]).
+    pub export: Option<crate::export::Job>,
+}
+
 pub async fn serve(
     addr: SocketAddr,
     grpc_addr: Option<SocketAddr>,
     data_dir: PathBuf,
     config: StoreConfig,
     auth: Auth,
-    mcp: crate::mcp::Access,
-    online_eval: Option<PathBuf>,
+    mcp: crate::mcp::Grant,
+    watch: Watch,
 ) -> anyhow::Result<()> {
     let store = Store::open(&data_dir, config)
         .map_err(|e| anyhow::anyhow!("failed to open store at {}: {e}", data_dir.display()))?;
-    if let Some(spec) = &online_eval {
+    if let Some(spec) = &watch.online_eval {
         crate::online::attach(&store, spec, &data_dir)?;
+    }
+    if let Some(rules) = &watch.monitors {
+        crate::monitor::attach(&store, rules, &data_dir).await?;
+    }
+    if let Some(job) = watch.export {
+        crate::export::attach(&store, &data_dir, job);
     }
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -228,7 +265,8 @@ pub async fn serve(
         "  query    GET  http://{local}/v1/spans  ·  GET http://{local}/v1/traces/{{trace_id}}"
     );
     tracing::info!(
-        "  mcp      POST http://{local}/mcp  (claude mcp add --transport http evald http://{local}/mcp)"
+        "  mcp      POST http://{local}/mcp  ({})  (claude mcp add --transport http evald http://{local}/mcp)",
+        mcp.access.describe()
     );
     tracing::info!(
         "  data     {}  (mount as a volume to persist across restarts)",
@@ -263,12 +301,30 @@ pub async fn serve(
     )
     .with_graceful_shutdown(on_shutdown(shutdown_rx.clone()));
 
+    let drain = store.clone();
     match grpc_addr {
         Some(gaddr) => {
             let grpc = crate::grpc::serve(gaddr, store, auth, on_shutdown(shutdown_rx.clone()));
             tokio::try_join!(async { http.await.map_err(anyhow::Error::from) }, grpc)?;
         }
         None => http.await?,
+    }
+    // The listeners have drained: no point can arrive now. Close every open metrics minute,
+    // so a clean stop loses none of what was acknowledged (a crash loses up to ~75 s). A minute
+    // that cannot be written is acknowledged data lost, so the stop is not a clean one.
+    if let Some(metrics) = drain.metrics_store().cloned() {
+        match tokio::task::spawn_blocking(move || metrics.close_all()).await {
+            Ok(Ok(r)) => tracing::info!(
+                minutes = r.minutes_closed,
+                blocks = r.blocks_written,
+                "metrics store closed its open minutes"
+            ),
+            Ok(Err(e)) => anyhow::bail!(
+                "the metrics store could not write all of its open minutes on the way out \
+                 (each one it could not write is lost): {e}"
+            ),
+            Err(e) => anyhow::bail!("the metrics store's last close panicked: {e}"),
+        }
     }
     Ok(())
 }
@@ -404,8 +460,59 @@ async fn export_logs(State(store): State<Store>, headers: HeaderMap, body: Bytes
     }
 }
 
-/// The paths an OTLP/HTTP exporter posts to. `/v1/metrics` is not served, but an exporter
-/// configured for every signal sends there too, and is owed an OTLP-shaped refusal.
+/// `POST /v1/metrics` — OTLP/HTTP metrics (protobuf or JSON) into the metrics store
+/// ([`crate::mstore`]). A point dropped by policy (its name is not on the allowlist, or it is a
+/// staleness marker) is acknowledged; a point refused for a reason the exporter should hear
+/// (a cap, late, malformed) is counted in `partial_success`. When the store is off — not
+/// asked for, or the directory is still format 1 — the reply says why, as OTLP UNIMPLEMENTED.
+async fn export_metrics(State(store): State<Store>, headers: HeaderMap, body: Bytes) -> Response {
+    let is_json = is_json_request(&headers);
+    let Some(metrics) = store.metrics_store() else {
+        let why = store
+            .metrics_off_reason()
+            .unwrap_or("the metrics store is off in this evald");
+        return (StatusCode::NOT_FOUND, format!("evald: {why}\n")).into_response();
+    };
+    if let Some(err) = store.disk_floor_error() {
+        return store_error_response(err, 0);
+    }
+    let request = match decode_body::<ExportMetricsServiceRequest>(is_json, &body) {
+        Ok(req) => req,
+        Err(rejected) => return rejected,
+    };
+    let report = metrics.ingest(&request, crate::mstore::now_unix_nano());
+    tracing::info!(
+        accepted = report.count(crate::mstore::Outcome::Accepted),
+        not_allowed = report.count(crate::mstore::Outcome::NotAllowed),
+        rejected = report.rejected(),
+        "ingesting OTLP/HTTP metrics"
+    );
+    metrics_response(is_json, &report)
+}
+
+/// The reply to a metrics export: full success, or `partial_success` naming what was refused.
+fn metrics_response(is_json: bool, report: &crate::mstore::IngestReport) -> Response {
+    if report.rejected() == 0 {
+        return success_response::<ExportMetricsServiceResponse>(is_json);
+    }
+    let reply = ExportMetricsServiceResponse {
+        partial_success: Some(ExportMetricsPartialSuccess {
+            rejected_data_points: report.rejected() as i64,
+            error_message: report.rejection_message(),
+        }),
+    };
+    if is_json {
+        match serde_json::to_vec(&reply) {
+            Ok(body) => ([(header::CONTENT_TYPE, CT_JSON)], body).into_response(),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("evald: {e}\n")).into_response(),
+        }
+    } else {
+        ([(header::CONTENT_TYPE, CT_PROTOBUF)], reply.encode_to_vec()).into_response()
+    }
+}
+
+/// The paths an OTLP/HTTP exporter posts to: their errors are OTLP-shaped, whatever produced
+/// them (a refusal, the auth gate, or a store that is off).
 const OTLP_PATHS: [&str; 3] = ["/v1/traces", "/v1/logs", "/v1/metrics"];
 
 /// `google.rpc.Status`: the body OTLP/HTTP prescribes for every 4xx and 5xx reply.
@@ -783,7 +890,7 @@ async fn get_meta() -> Response {
 /// and CLIs do not, is not affected.
 async fn post_mcp(
     State(store): State<Store>,
-    access: Option<axum::Extension<crate::mcp::Access>>,
+    grant: Option<axum::Extension<crate::mcp::Grant>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -796,7 +903,7 @@ async fn post_mcp(
                 .into_response();
         }
     }
-    let access = access.map(|a| a.0).unwrap_or_default();
+    let grant = grant.map(|g| g.0).unwrap_or_default();
     let msg: Json2 = match serde_json::from_slice(&body) {
         Ok(m) => m,
         Err(e) => {
@@ -807,7 +914,7 @@ async fn post_mcp(
                 .into_response()
         }
     };
-    match crate::mcp::handle(&store, access, msg).await {
+    match crate::mcp::handle(&store, &grant, msg).await {
         Some(reply) => axum::Json(reply).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }
@@ -885,6 +992,8 @@ struct ScoreInput {
     source: Option<ScoreSource>,
     comment: Option<String>,
     config_id: Option<String>,
+    /// Who gave a human label ([`Score::reviewer`]).
+    reviewer: Option<String>,
     ts_unix_nano: Option<u64>,
 }
 
@@ -1050,6 +1159,454 @@ async fn post_sql(State(store): State<Store>, body: Bytes) -> Response {
     }
 }
 
+/// Set on a request the bearer gate let through: it carried a valid token.
+#[derive(Debug, Clone, Copy)]
+struct Authenticated;
+
+/// Middleware: a browser write (any method but `GET` / `HEAD` / `OPTIONS`) from a page on another
+/// site is refused with `403` ([`browser_write_allowed`]), on every route. With the bearer
+/// gate off, a page you visit could otherwise make your browser post spans, scores, labels or
+/// SQL to a local evald: a `text/plain` POST needs no CORS preflight. evald answers no CORS, so
+/// no client that works across origins today is turned away.
+async fn refuse_cross_site_writes(req: Request, next: Next) -> Response {
+    if matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+    ) {
+        return next.run(req).await;
+    }
+    let authenticated = req.extensions().get::<Authenticated>().is_some();
+    if !browser_write_allowed(req.headers(), authenticated) {
+        return cross_site_refused();
+    }
+    next.run(req).await
+}
+
+/// Whether a browser may make this write.
+/// - A request that passed the bearer gate: a page on another site cannot hold the token, and
+///   cannot send `Authorization` across origins without a preflight evald does not answer.
+/// - Otherwise: no `Origin` (a CLI, curl, an agent); a loopback `Origin`; or the page evald
+///   serves, whose `Origin` is the `Host` asked for, when that host is a loopback name or an
+///   IP address. A matching DNS name is not enough without the gate: under DNS rebinding an
+///   attacker's name resolves to this server and the browser sends it as both.
+fn browser_write_allowed(headers: &HeaderMap, authenticated: bool) -> bool {
+    if authenticated {
+        return true;
+    }
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let origin = origin.to_str().unwrap_or("");
+    if mcp_origin_allowed(origin) {
+        return true;
+    }
+    let authority = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+        .map(|rest| rest.split('/').next().unwrap_or(""));
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
+    let (Some(a), Some(h)) = (authority, host) else {
+        return false;
+    };
+    if a.is_empty() || !a.eq_ignore_ascii_case(h) {
+        return false;
+    }
+    let name = match h.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => h.rsplit_once(':').map_or(h, |(n, _)| n),
+    };
+    crate::egress::is_loopback_host(name) || name.parse::<std::net::IpAddr>().is_ok()
+}
+
+fn cross_site_refused() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        "evald: a write from a page on another site is refused\n",
+    )
+        .into_response()
+}
+
+/// `POST /v1/review/queue` — the queue `evald review` labels: a [`crate::review::Spec`] in, a
+/// [`crate::review::Queue`] out, as the reviewer named in it sees it.
+async fn post_review_queue(State(store): State<Store>, body: Bytes) -> Response {
+    let spec: crate::review::Spec = match serde_json::from_slice(&body) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("evald: invalid review queue body: {e}\n"),
+            )
+                .into_response()
+        }
+    };
+    match crate::review::queue(&store, &spec).await {
+        Ok(q) => Json(q).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            format!("evald: review queue: {e:#}\n"),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct EvalRunsQuery {
+    limit: Option<usize>,
+}
+
+/// `GET /v1/eval/runs` — the eval runs in this data directory, newest first: each one's
+/// manifest (name, dataset, item count and hash) and evaluator means. `?limit=`, 50 by default,
+/// at most 500.
+async fn list_eval_runs(State(store): State<Store>, Query(q): Query<EvalRunsQuery>) -> Response {
+    let limit = q.limit.unwrap_or(50).clamp(1, 500);
+    match crate::eval::list_runs(&store, limit).await {
+        Ok(runs) => Json(runs).into_response(),
+        Err(e) => {
+            tracing::error!(error = %format!("{e:#}"), "listing eval runs failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "evald: listing eval runs failed\n",
+            )
+                .into_response()
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct EvalCompareQuery {
+    a: Option<String>,
+    b: Option<String>,
+    alpha: Option<f64>,
+    tolerance: Option<f64>,
+    significance: Option<bool>,
+}
+
+/// `GET /v1/eval/compare?a=<run>&b=<run>` — run B against run A: the document
+/// `eval compare --json` writes, and under `items` each evaluator's items both runs scored,
+/// worst change first, with the span, trace or session each one is.
+///
+/// `b` defaults to the newest run, and `a` to the run before it of the same eval (as
+/// `eval compare previous` finds it). The verdict, `passed`, is
+/// `eval compare --fail-on-regression --significance` at `alpha` (0.05) and `tolerance` (0);
+/// `significance=false` gates on any drop past the tolerance instead.
+async fn eval_compare(State(store): State<Store>, Query(q): Query<EvalCompareQuery>) -> Response {
+    let bad = |why: String| (StatusCode::BAD_REQUEST, format!("evald: {why}\n")).into_response();
+    let missing = |why: String| (StatusCode::NOT_FOUND, format!("evald: {why}\n")).into_response();
+    let failed = |e: anyhow::Error| {
+        tracing::error!(error = %format!("{e:#}"), "comparing eval runs failed");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "evald: comparing the runs failed\n",
+        )
+            .into_response()
+    };
+    let alpha = q.alpha.unwrap_or(0.05);
+    if !(alpha > 0.0 && alpha < 1.0) {
+        return bad(format!("alpha is between 0 and 1, not {alpha}"));
+    }
+    let tolerance = q.tolerance.unwrap_or(0.0);
+    if !(tolerance.is_finite() && tolerance >= 0.0) {
+        return bad(format!("tolerance is 0 or more, not {tolerance}"));
+    }
+    let given = |r: Option<String>| r.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let b = match given(q.b) {
+        Some(b) => b,
+        None => match crate::eval::list_runs(&store, 1).await {
+            Ok(runs) => match runs.into_iter().next() {
+                Some(r) => r.run_id,
+                None => return missing("no eval runs in this data directory yet".into()),
+            },
+            Err(e) => return failed(e),
+        },
+    };
+    let a = match given(q.a) {
+        Some(a) => a,
+        None => match crate::eval::previous_run(&store, &b).await {
+            Ok(Some(a)) => a,
+            Ok(None) => {
+                return missing(format!(
+                    "run {b} is the first run of its eval here: name run A"
+                ))
+            }
+            Err(e) => return missing(format!("{e}")),
+        },
+    };
+    for run in [&a, &b] {
+        match crate::eval::is_scored(&store, run) {
+            Ok(true) => {}
+            Ok(false) => return missing(crate::eval::unscored_reason(&store, run)),
+            Err(e) => return failed(e),
+        }
+    }
+    let opts = crate::eval::CompareOpts {
+        fail_on_regression: true,
+        tolerance,
+        significance: q.significance.unwrap_or(true),
+        alpha,
+        non_inferior_margin: None,
+        reprice: false,
+        same_dataset: false,
+    };
+    let report = match crate::eval::compare_runs(&store, &a, &b, alpha) {
+        Ok(r) => r,
+        Err(e) => return failed(e),
+    };
+    let items = match crate::eval::item_pairs(&store, &a, &b).await {
+        Ok(i) => i,
+        Err(e) => return failed(e),
+    };
+    let passed = crate::eval::passes(&report, &opts);
+    let mut doc = crate::report::compare(&report, &opts, passed);
+    doc["items"] = items
+        .into_iter()
+        .map(|(name, paired)| {
+            let v = match paired {
+                Ok(p) => serde_json::to_value(p).unwrap_or_default(),
+                Err(why) => serde_json::json!({ "error": why }),
+            };
+            (name, v)
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into();
+    Json(doc).into_response()
+}
+
+/// `GET /v1/datasets` — the datasets under `<data_dir>/datasets/`, by name, with the item count
+/// and hash from each one's manifest.
+async fn list_datasets(State(store): State<Store>) -> Response {
+    let dir = store.data_dir().to_path_buf();
+    match tokio::task::spawn_blocking(move || crate::dataset::list_named(&dir)).await {
+        Ok(Ok(list)) => Json(list).into_response(),
+        Ok(Err(e)) => {
+            tracing::error!(error = %format!("{e:#}"), "listing datasets failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "evald: listing the datasets failed\n",
+            )
+                .into_response()
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "listing datasets panicked");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// `GET /v1/queries` — the saved queries ([`crate::queries`]), by name, each with its SQL.
+async fn list_queries(State(store): State<Store>) -> Response {
+    let dir = store.data_dir().to_path_buf();
+    match tokio::task::spawn_blocking(move || crate::queries::list(&dir)).await {
+        Ok(Ok(list)) => Json(list).into_response(),
+        Ok(Err(e)) => {
+            tracing::error!(error = %format!("{e:#}"), "listing saved queries failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "evald: listing the saved queries failed\n",
+            )
+                .into_response()
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "listing saved queries panicked");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct QueryBody {
+    sql: String,
+}
+
+/// `PUT /v1/queries/{name}` — save `{"sql": "…"}` as `name`, replacing a query of that name. A
+/// query must be one read-only statement, as `POST /v1/sql` requires: `201` when the name is
+/// new, `200` when it replaced one, `400` for a name or a query that is not one.
+async fn put_query(
+    State(store): State<Store>,
+    AxPath(name): AxPath<String>,
+    body: Bytes,
+) -> Response {
+    let req: QueryBody = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("evald: invalid query body: {e}\n"),
+            )
+                .into_response()
+        }
+    };
+    let dir = store.data_dir().to_path_buf();
+    match tokio::task::spawn_blocking(move || crate::queries::save(&dir, &name, &req.sql)).await {
+        Ok(Ok((saved_as, created))) => {
+            let status = if created {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            };
+            // The name it is saved and listed under, which leads back to its file.
+            (status, Json(serde_json::json!({ "name": saved_as }))).into_response()
+        }
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, format!("evald: {e}\n")).into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "saving a query panicked");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// `DELETE /v1/queries/{name}` — `204`, or `404` when there is no such query.
+async fn delete_query(State(store): State<Store>, AxPath(name): AxPath<String>) -> Response {
+    let dir = store.data_dir().to_path_buf();
+    match tokio::task::spawn_blocking(move || crate::queries::remove(&dir, &name)).await {
+        Ok(Ok(true)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(false)) => (StatusCode::NOT_FOUND, "evald: no such saved query\n").into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, format!("evald: {e}\n")).into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "deleting a query panicked");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// The most items one `POST /v1/datasets/{name}/items` adds.
+const DATASET_POST_MAX: usize = 10_000;
+
+#[derive(serde::Deserialize)]
+struct DatasetItemsBody {
+    items: Vec<crate::eval::DatasetItem>,
+    /// Leave out an item already in the dataset (default `true`): for a session, the session.
+    #[serde(default = "dedupe_default")]
+    dedupe: bool,
+}
+
+fn dedupe_default() -> bool {
+    true
+}
+
+/// What a write recorded about its items: how many, and the first few they name.
+fn items_detail(items: &[crate::eval::DatasetItem]) -> String {
+    let named: Vec<&str> = items
+        .iter()
+        .filter_map(|i| {
+            i.session_id
+                .as_deref()
+                .or(i.trace_id.as_deref())
+                .or(i.span_id.as_deref())
+        })
+        .take(5)
+        .collect();
+    let more = items.len().saturating_sub(named.len());
+    match (named.is_empty(), more) {
+        (true, _) => format!("{} item(s) over HTTP", items.len()),
+        (false, 0) => format!("{} item(s) over HTTP: {}", items.len(), named.join(", ")),
+        (false, more) => format!(
+            "{} item(s) over HTTP: {} and {more} more",
+            items.len(),
+            named.join(", ")
+        ),
+    }
+}
+
+/// `POST /v1/datasets/{name}/items` — add items to `<data_dir>/datasets/<name>.jsonl` (made if
+/// it is not there) and refresh its manifest, recording the request as a source of kind `ui`.
+/// The console's Sessions view adds sessions this way: `{"items":[{"session_id":"…"}]}`. The
+/// same write as `evald dataset from-sql --append` and MCP `add_to_dataset`.
+async fn post_dataset_items(
+    State(store): State<Store>,
+    AxPath(name): AxPath<String>,
+    body: Bytes,
+) -> Response {
+    let bad = |why: String| (StatusCode::BAD_REQUEST, format!("evald: {why}\n")).into_response();
+    if let Err(e) = crate::dataset::named_path(store.data_dir(), &name) {
+        return bad(format!("{e}"));
+    }
+    let req: DatasetItemsBody = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return bad(format!("invalid dataset items body: {e}")),
+    };
+    if req.items.is_empty() {
+        return bad("no items to add".into());
+    }
+    if req.items.len() > DATASET_POST_MAX {
+        return bad(format!(
+            "{} items: at most {DATASET_POST_MAX} in one request",
+            req.items.len()
+        ));
+    }
+    let source = crate::dataset::version::Source::now("ui", items_detail(&req.items));
+    // The name as given: `add_named` resolves it once, and the reply names the file it wrote.
+    match crate::dataset::add_named(
+        store.data_dir(),
+        &name,
+        req.items,
+        crate::dataset::version::WriteMode::Append,
+        req.dedupe,
+        source,
+    )
+    .await
+    {
+        Ok((path, r)) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({
+                "dataset": crate::dataset::name_of(&path),
+                "path": format!(
+                    "{}/{}",
+                    crate::dataset::DIR,
+                    path.file_name().and_then(|n| n.to_str()).unwrap_or_default()
+                ),
+                "added": r.added,
+                "duplicates": r.duplicates,
+                "total": r.total,
+                "hash": r.hash,
+            })),
+        )
+            .into_response(),
+        Err(e) => {
+            tracing::error!(dataset = %name, error = %format!("{e:#}"), "adding to a dataset failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "evald: adding to the dataset failed\n",
+            )
+                .into_response()
+        }
+    }
+}
+
+/// `POST /v1/review/labels` — one reviewer's labels on one target, checked against the
+/// rubric they answer, stored as human scores. `201 {"ids": [...]}`.
+async fn post_review_labels(State(store): State<Store>, body: Bytes) -> Response {
+    let req: crate::review::LabelRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("evald: invalid review label body: {e}\n"),
+            )
+                .into_response()
+        }
+    };
+    let scores = match req.scores(now_unix_nano()) {
+        Ok(s) => s,
+        Err(why) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("evald: review label: {why}\n"),
+            )
+                .into_response()
+        }
+    };
+    if let Err(e) = store.put_scores(&scores) {
+        tracing::error!(error = %e, "storing review labels failed");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "evald: storing the labels failed\n",
+        )
+            .into_response();
+    }
+    let ids: Vec<String> = scores.into_iter().map(|s| s.id).collect();
+    (StatusCode::CREATED, Json(serde_json::json!({ "ids": ids }))).into_response()
+}
+
 /// Phoenix-compatible span-annotation envelope: `{ "data": [ { ... } ] }`.
 #[derive(serde::Deserialize)]
 struct SpanAnnotationsBody {
@@ -1064,6 +1621,9 @@ struct SpanAnnotation {
     result: Option<AnnotationResult>,
     /// Optional dedup/upsert key (Phoenix semantics).
     identifier: Option<String>,
+    /// Phoenix's free-form metadata. Only `reviewer` is read: it becomes the label's
+    /// [`Score::reviewer`].
+    metadata: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -1124,7 +1684,16 @@ async fn post_span_annotations(
             Some("HUMAN") => ScoreSource::Human,
             _ => ScoreSource::Eval, // LLM / CODE / unspecified
         };
+        let reviewer = a
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("reviewer"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(str::to_string);
         scores.push(Score {
+            reviewer,
             id,
             target: ScoreTarget::Span(a.span_id),
             name: a.name,
@@ -1363,7 +1932,12 @@ fn resolve_score(input: ScoreInput, default_source: ScoreSource) -> Result<Score
         return Err("a score needs a value (number/string/bool, or num_value/str_value)".into());
     }
 
+    let reviewer = input
+        .reviewer
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty());
     Ok(Score {
+        reviewer,
         id: input.id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
         target,
         name: input.name,
@@ -1917,8 +2491,9 @@ mod tests {
     }
 
     // A full Phoenix-shaped span-annotation payload: the LLM/CODE/HUMAN annotator kind, the
-    // result{label,score,explanation}, optional metadata (accepted + ignored — evald has no
-    // metadata field), and the identifier upsert key. Locks the Phoenix REST contract.
+    // result{label,score,explanation}, optional metadata (its `reviewer` becomes the score's
+    // reviewer; the rest is ignored), and the identifier upsert key. Locks the Phoenix REST
+    // contract.
     const PHOENIX_ANNOTATION: &str = r#"{"data":[{
         "span_id":"0123456789abcdef",
         "name":"correctness",
@@ -1955,6 +2530,11 @@ mod tests {
         assert_eq!(s.str_value.as_deref(), Some("correct"));
         assert_eq!(s.comment.as_deref(), Some("looks right"));
         assert!(matches!(s.source, ScoreSource::Human));
+        assert_eq!(
+            s.reviewer.as_deref(),
+            Some("alice"),
+            "metadata.reviewer is kept"
+        );
 
         // Re-posting the same identifier upserts (Phoenix semantics) — no duplicate row.
         let resp2 = router(store.clone())
@@ -2599,6 +3179,571 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queries_are_saved_listed_replaced_and_deleted() {
+        let (store, dir) = test_store();
+        let app = router(store);
+        let send = |app: Router, method: &str, uri: &str, body: &str| {
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::CONTENT_TYPE, CT_JSON)
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            async move { app.oneshot(req).await.unwrap() }
+        };
+        let put = r#"{"sql":"SELECT model, COUNT(*) AS n FROM spans GROUP BY model"}"#;
+        let resp = send(app.clone(), "PUT", "/v1/queries/by-model", put).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(json_body(resp).await["name"], "by-model");
+        let resp = send(
+            app.clone(),
+            "PUT",
+            "/v1/queries/by-model.sql",
+            r#"{"sql":"SELECT 1"}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "replaced");
+
+        let resp = app.clone().oneshot(get("/v1/queries")).await.unwrap();
+        let listed = json_body(resp).await;
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert_eq!(listed[0]["name"], "by-model");
+        assert_eq!(listed[0]["sql"], "SELECT 1\n");
+        assert!(dir.path().join("queries/by-model.sql").is_file());
+
+        // One `.sql` is dropped, once: the reply names the query as it is saved and listed.
+        let resp = send(
+            app.clone(),
+            "PUT",
+            "/v1/queries/report.sql.sql",
+            r#"{"sql":"SELECT 2"}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(json_body(resp).await["name"], "report.sql.sql");
+        assert!(dir.path().join("queries/report.sql.sql").is_file());
+        let resp = send(app.clone(), "DELETE", "/v1/queries/report.sql.sql", "").await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert!(!dir.path().join("queries/report.sql.sql").exists());
+
+        // A write, a second statement, a name that leaves the directory: refused, nothing saved.
+        for (uri, body) in [
+            ("/v1/queries/drop", r#"{"sql":"DELETE FROM spans"}"#),
+            ("/v1/queries/two", r#"{"sql":"SELECT 1; SELECT 2"}"#),
+            ("/v1/queries/..%2Fescape", r#"{"sql":"SELECT 1"}"#),
+            ("/v1/queries/ok", "not json"),
+        ] {
+            let resp = send(app.clone(), "PUT", uri, body).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri} {body}");
+        }
+        assert!(!dir.path().join("escape.sql").exists());
+        assert!(!dir.path().join("queries/drop.sql").exists());
+
+        let resp = send(app.clone(), "DELETE", "/v1/queries/by-model", "").await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        let resp = send(app.clone(), "DELETE", "/v1/queries/by-model", "").await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn the_eval_routes_list_runs_and_compare_them_item_by_item() {
+        // No runs yet: an empty list, and nothing to compare.
+        let (store, _empty) = test_store();
+        let app = router(store);
+        let resp = app.clone().oneshot(get("/v1/eval/runs")).await.unwrap();
+        assert_eq!(json_body(resp).await, serde_json::json!([]));
+        let resp = app.oneshot(get("/v1/eval/compare")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // Two runs of one eval; the second gets the span item wrong.
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("store");
+        let dataset = dir.path().join("d.jsonl");
+        let config = dir.path().join("e.yaml");
+        std::fs::write(
+            &config,
+            "name: support\ndataset: ./d.jsonl\nevaluators:\n  - type: exact_match\n",
+        )
+        .unwrap();
+        let mut ids = Vec::new();
+        for (n, output) in ["yes", "nope"].into_iter().enumerate() {
+            std::fs::write(
+                &dataset,
+                format!(
+                    "{{\"span_id\":\"00000000000000a1\",\"output\":\"{output}\",\"expected_output\":\"yes\"}}\n\
+                     {{\"session_id\":\"sess-1\",\"output\":\"x\",\"expected_output\":\"x\"}}\n"
+                ),
+            )
+            .unwrap();
+            let json = dir.path().join(format!("run{n}.json"));
+            let reports = crate::report::Outputs {
+                json: Some(&json),
+                markdown: None,
+                stdout: false,
+            };
+            crate::eval::run_command_reports(&config, &data_dir, None, reports, false)
+                .await
+                .unwrap();
+            let doc: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&json).unwrap()).unwrap();
+            ids.push(doc["run_id"].as_str().unwrap().to_string());
+        }
+        let (first, second) = (&ids[0], &ids[1]);
+        let store = Store::open(&data_dir, StoreConfig::default()).unwrap();
+        let app = router(store);
+        let ask = |uri: String| {
+            let app = app.clone();
+            async move { app.oneshot(get(&uri)).await.unwrap() }
+        };
+
+        let runs = json_body(ask("/v1/eval/runs".into()).await).await;
+        assert_eq!(runs[0]["run_id"], second.as_str(), "newest first");
+        assert_eq!(runs[0]["name"], "support");
+        assert_eq!(runs[0]["means"]["exact_match"], 0.5);
+        assert_eq!(runs[1]["means"]["exact_match"], 1.0);
+
+        // By default: the newest run against the one before it, as `eval compare --json` says,
+        // with each item's change and what it is.
+        let resp = ask("/v1/eval/compare".into()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let doc = json_body(resp).await;
+        assert_eq!(doc["kind"], "eval_compare");
+        assert_eq!(
+            (&doc["run_a"], &doc["run_b"]),
+            (&serde_json::json!(first), &serde_json::json!(second))
+        );
+        assert_eq!(doc["evaluators"][0]["name"], "exact_match");
+        assert_eq!(doc["evaluators"][0]["delta"], -0.5);
+        assert_eq!(doc["evaluators"][0]["regressed"], true);
+        let pairs = &doc["items"]["exact_match"]["pairs"];
+        assert_eq!(pairs[0]["key"], "00000000000000a1");
+        assert_eq!(pairs[0]["delta"], -1.0);
+        assert_eq!(
+            pairs[0]["target"],
+            serde_json::json!({"type": "span", "id": "00000000000000a1"})
+        );
+        assert_eq!(pairs[1]["target"]["type"], "session");
+        // Only an output changed, not the test cases: the runs are comparable.
+        assert!(doc["dataset_change"].is_null(), "{}", doc["dataset_change"]);
+
+        // Any drop fails the gate without the significance test; runs named either way round.
+        let doc = json_body(
+            ask(format!(
+                "/v1/eval/compare?a={first}&b={second}&significance=false"
+            ))
+            .await,
+        )
+        .await;
+        assert_eq!(doc["passed"], false);
+        let doc = json_body(
+            ask(format!(
+                "/v1/eval/compare?a={second}&b={first}&significance=false"
+            ))
+            .await,
+        )
+        .await;
+        assert_eq!(doc["passed"], true);
+        assert_eq!(doc["items"]["exact_match"]["pairs"][1]["delta"], 1.0);
+
+        // An unknown run, a first run with no run A, and bad gate settings are refused.
+        let resp = ask(format!("/v1/eval/compare?a={first}&b=ghost")).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(String::from_utf8(body_bytes(resp).await.to_vec())
+            .unwrap()
+            .contains("unknown run id"));
+        let resp = ask(format!("/v1/eval/compare?b={first}")).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        for q in ["alpha=2", "alpha=0", "tolerance=-1"] {
+            let resp = ask(format!("/v1/eval/compare?{q}")).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{q}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sessions_are_added_to_a_named_dataset_and_listed() {
+        let (store, dir) = test_store();
+        let app = router(store);
+        let list = |app: Router| async move {
+            let resp = app.oneshot(get("/v1/datasets")).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            json_body(resp).await
+        };
+        assert_eq!(list(app.clone()).await, serde_json::json!([]));
+
+        let add = |app: Router, name: &str, body: &str| {
+            let req = post_json(&format!("/v1/datasets/{name}/items"), body);
+            async move { app.oneshot(req).await.unwrap() }
+        };
+        let resp = add(
+            app.clone(),
+            "picked",
+            r#"{"items":[{"session_id":"s1"},{"session_id":"s2"}]}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let r = json_body(resp).await;
+        assert_eq!(
+            (r["added"].as_u64(), r["total"].as_u64()),
+            (Some(2), Some(2))
+        );
+        assert_eq!(r["path"], "datasets/picked.jsonl");
+
+        // The same session again is left out; a new one is added after the first two.
+        let resp = add(
+            app.clone(),
+            "picked.jsonl",
+            r#"{"items":[{"session_id":"s2"},{"session_id":"s3"}]}"#,
+        )
+        .await;
+        let r = json_body(resp).await;
+        assert_eq!(
+            (
+                r["added"].as_u64(),
+                r["duplicates"].as_u64(),
+                r["total"].as_u64()
+            ),
+            (Some(1), Some(1), Some(3))
+        );
+        let text = std::fs::read_to_string(dir.path().join("datasets/picked.jsonl")).unwrap();
+        let ids: Vec<String> = text
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<serde_json::Value>(l).unwrap()["session_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(ids, ["s1", "s2", "s3"]);
+        let manifest =
+            crate::dataset::version::Manifest::read(&dir.path().join("datasets/picked.jsonl"))
+                .unwrap()
+                .unwrap();
+        assert_eq!(manifest.sources.len(), 2);
+        assert_eq!(manifest.sources[0].kind, "ui");
+        assert!(
+            manifest.sources[1].detail.contains("s2, s3"),
+            "{:?}",
+            manifest.sources
+        );
+
+        let listed = list(app.clone()).await;
+        assert_eq!(listed[0]["name"], "picked");
+        assert_eq!(listed[0]["items"], 3);
+        assert_eq!(listed[0]["hash"], r["hash"]);
+
+        // One `.jsonl` is dropped from a name, once: `picked.jsonl.jsonl` is its own dataset,
+        // not `picked`, and it is listed under a name that leads back to it.
+        let resp = add(
+            app.clone(),
+            "picked.jsonl.jsonl",
+            r#"{"items":[{"session_id":"s9"}]}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let r = json_body(resp).await;
+        assert_eq!(r["path"], "datasets/picked.jsonl.jsonl");
+        assert_eq!(r["dataset"], "picked.jsonl.jsonl");
+        assert_eq!(r["total"], 1);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("datasets/picked.jsonl"))
+                .unwrap()
+                .lines()
+                .count(),
+            3
+        );
+        let names: Vec<serde_json::Value> = list(app.clone())
+            .await
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["name"].clone())
+            .collect();
+        assert_eq!(names, ["picked", "picked.jsonl.jsonl"]);
+        let resp = add(
+            app.clone(),
+            "picked.jsonl.jsonl",
+            r#"{"items":[{"session_id":"s10"}]}"#,
+        )
+        .await;
+        assert_eq!(json_body(resp).await["total"], 2);
+
+        // A name that would leave the directory, an empty or an unreadable body: refused.
+        for (name, body) in [
+            ("..%2Fescape", r#"{"items":[{"session_id":"s"}]}"#),
+            (".hidden", r#"{"items":[{"session_id":"s"}]}"#),
+            ("ok", r#"{"items":[]}"#),
+            ("ok", r#"{"items":[{"input":"no output, no provenance"}]}"#),
+            ("ok", "not json"),
+        ] {
+            let resp = add(app.clone(), name, body).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{name} {body}");
+        }
+        assert!(!dir.path().join("escape.jsonl").exists());
+        assert!(!dir.path().join("datasets/ok.jsonl").exists());
+    }
+
+    #[tokio::test]
+    async fn the_review_routes_queue_and_label_as_the_cli_does() {
+        let (store, _dir) = test_store();
+        let mut span = crate::store::test_span(&format!("{:032x}", 1), "00000000000000aa", 1_000);
+        span.name = "answer".into();
+        span.output_value = Some("4".into());
+        store.append(vec![span]).await.unwrap();
+        let app = router(store);
+
+        let spec = r#"{"sql":"SELECT span_id FROM spans","rubric":["correct=pass","helpful=1..5"],
+                       "reviewer":"dana"}"#;
+        let resp = app
+            .clone()
+            .oneshot(post_json("/v1/review/queue", spec))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let q = json_body(resp).await;
+        assert_eq!(q["queued"], 1);
+        assert_eq!(q["items"][0]["target_type"], "span");
+        assert_eq!(q["items"][0]["target_id"], "00000000000000aa");
+        assert_eq!(q["items"][0]["output"], "4");
+        assert_eq!(q["rubric"][1]["scale"]["kind"], "range");
+
+        let label = r#"{"target_type":"span","target_id":"00000000000000aa","reviewer":"dana",
+                        "rubric":["correct=pass","helpful=1..5"],"values":{"correct":1,"helpful":5}}"#;
+        let resp = app
+            .clone()
+            .oneshot(post_json("/v1/review/labels", label))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(json_body(resp).await["ids"].as_array().unwrap().len(), 2);
+        // Labelled in full: the queue no longer holds it for dana.
+        let resp = app
+            .clone()
+            .oneshot(post_json("/v1/review/queue", spec))
+            .await
+            .unwrap();
+        let q = json_body(resp).await;
+        assert_eq!(
+            (q["done"].as_u64(), q["items"].as_array().unwrap().len()),
+            (Some(1), 0)
+        );
+
+        let off_scale = label.replace(r#""helpful":5"#, r#""helpful":7"#);
+        let resp = app
+            .clone()
+            .oneshot(post_json("/v1/review/labels", &off_scale))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let resp = app
+            .oneshot(post_json(
+                "/v1/review/queue",
+                r#"{"rubric":["a=9..1"],"reviewer":"dana"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_page_on_another_site_cannot_label_through_the_browser() {
+        // Both review routes, each with the body it takes and the status it answers when allowed.
+        let routes = [
+            (
+                "/v1/review/labels",
+                r#"{"target_type":"span","target_id":"aa","reviewer":"x",
+                    "rubric":["correct=pass"],"values":{"correct":1}}"#,
+                StatusCode::CREATED,
+            ),
+            (
+                "/v1/review/queue",
+                r#"{"sql":"SELECT span_id FROM spans","rubric":["correct=pass"],"reviewer":"x"}"#,
+                StatusCode::OK,
+            ),
+        ];
+        let req = |uri: &str, body: &str, origin: Option<&str>, host: &str, token: Option<&str>| {
+            let mut r = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::HOST, host)
+                .header(header::CONTENT_TYPE, "text/plain");
+            if let Some(o) = origin {
+                r = r.header(header::ORIGIN, o);
+            }
+            if let Some(t) = token {
+                r = r.header(header::AUTHORIZATION, format!("Bearer {t}"));
+            }
+            r.body(Body::from(body.to_string())).unwrap()
+        };
+        let (store, _dir) = test_store();
+        let app = router(store);
+        let (store, _gdir) = test_store();
+        let gated = auth_router(store);
+        for (uri, body, ok) in routes {
+            for (origin, host, allowed) in [
+                // Another site.
+                (Some("https://evil.example"), "127.0.0.1:4318", false),
+                // DNS rebinding: the attacker's name, resolved to this server, is sent as both.
+                (Some("http://evil.example:4318"), "evil.example:4318", false),
+                // The console, opened at an address or on this machine.
+                (Some("http://10.0.0.5:4318"), "10.0.0.5:4318", true),
+                (Some("http://[::1]:4318"), "[::1]:4318", true),
+                (Some("http://127.0.0.1:5173"), "127.0.0.1:4318", true),
+                // No Origin: curl, a script, an agent.
+                (None, "127.0.0.1:4318", true),
+            ] {
+                let want = if allowed { ok } else { StatusCode::FORBIDDEN };
+                let resp = app
+                    .clone()
+                    .oneshot(req(uri, body, origin, host, None))
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), want, "{uri}: {origin:?} on {host}");
+            }
+            // Behind the gate, the token is the proof (a header-injecting proxy adds it for the
+            // console): with it a page by name passes, without it nothing does.
+            let named = (Some("https://evald.corp"), "evald.corp");
+            let resp = gated
+                .clone()
+                .oneshot(req(uri, body, named.0, named.1, Some(TEST_TOKEN)))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), ok, "{uri} behind the gate, with a token");
+            let resp = gated
+                .clone()
+                .oneshot(req(uri, body, named.0, named.1, None))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{uri} without one");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_route_takes_a_write_from_a_page_on_another_site() {
+        // Every write route, each with a body a script could send it.
+        let routes = [
+            ("/v1/traces", r#"{"resourceSpans":[]}"#),
+            ("/v1/logs", r#"{"resourceLogs":[]}"#),
+            ("/v1/scores", r#"{"span_id":"aa","name":"n","value":1}"#),
+            ("/v1/span_annotations", r#"{"data":[]}"#),
+            ("/v1/sql", r#"{"sql":"SELECT 1"}"#),
+            (
+                "/v1/review/queue",
+                r#"{"sql":"SELECT span_id FROM spans","rubric":["c=pass"],"reviewer":"x"}"#,
+            ),
+            (
+                "/v1/review/labels",
+                r#"{"target_type":"span","target_id":"aa","reviewer":"x","rubric":["c=pass"],"values":{"c":1}}"#,
+            ),
+            (
+                "/v1/datasets/cross/items",
+                r#"{"items":[{"session_id":"s1"}]}"#,
+            ),
+            ("/mcp", MCP_INIT),
+        ];
+        let post = |uri: &str, body: &str, origin: Option<&str>, host: &str, token: bool| {
+            // text/plain: the type a page on another site can send without a preflight.
+            let mut r = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::HOST, host)
+                .header(header::CONTENT_TYPE, "text/plain");
+            if let Some(o) = origin {
+                r = r.header(header::ORIGIN, o);
+            }
+            if token {
+                r = r.header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"));
+            }
+            r.body(Body::from(body.to_string())).unwrap()
+        };
+        let (store, dir) = test_store();
+        let app = router(store);
+        let (store, _gdir) = test_store();
+        let gated = auth_router(store);
+        for (uri, body) in routes {
+            for (origin, host) in [
+                (Some("https://evil.example"), "127.0.0.1:4318"),
+                (Some("http://evil.example:4318"), "evil.example:4318"), // DNS rebinding
+            ] {
+                let resp = app
+                    .clone()
+                    .oneshot(post(uri, body, origin, host, false))
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{uri}: {origin:?}");
+            }
+            // Refused before the handler: nothing was written (the dataset is made below, by
+            // the allowed requests).
+            if uri.starts_with("/v1/datasets/") {
+                assert!(
+                    !dir.path().join("datasets/cross.jsonl").exists(),
+                    "{uri} wrote a dataset from another site"
+                );
+            }
+            // A script (no Origin) and a page on this machine reach the handler, whatever it
+            // then answers.
+            for origin in [None, Some("http://localhost:3000")] {
+                let resp = app
+                    .clone()
+                    .oneshot(post(uri, body, origin, "127.0.0.1:4318", false))
+                    .await
+                    .unwrap();
+                assert_ne!(resp.status(), StatusCode::FORBIDDEN, "{uri}: {origin:?}");
+            }
+            // Behind the gate a valid token is the proof (`/mcp` keeps its own loopback rule).
+            if uri != "/mcp" {
+                let resp = gated
+                    .clone()
+                    .oneshot(post(
+                        uri,
+                        body,
+                        Some("https://evald.corp"),
+                        "evald.corp",
+                        true,
+                    ))
+                    .await
+                    .unwrap();
+                let st = resp.status();
+                assert!(
+                    st != StatusCode::FORBIDDEN && st != StatusCode::UNAUTHORIZED,
+                    "{uri}: {st}"
+                );
+            }
+        }
+        // A read is not a write: a page elsewhere cannot read the answer without CORS anyway.
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/stats")
+                    .header(header::ORIGIN, "https://evil.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_posted_human_label_keeps_its_reviewer() {
+        let (store, _dir) = test_store();
+        let app = router(store);
+        let resp = app
+            .clone()
+            .oneshot(post_json(
+                "/v1/scores",
+                r#"{"span_id":"ab","name":"correct","value":1,"source":"human","reviewer":" bob "}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let resp = app.oneshot(get("/v1/scores?span_id=ab")).await.unwrap();
+        let scores = json_body(resp).await;
+        assert_eq!(scores[0]["reviewer"], "bob", "trimmed and kept");
+        assert_eq!(scores[0]["source"], "human");
+    }
+
+    #[tokio::test]
     async fn post_scores_array_and_categorical_value() {
         let (store, _dir) = test_store();
         let app = router(store);
@@ -3083,6 +4228,7 @@ mod tests {
         store.append(spans).await.unwrap();
 
         let score = |span_id: &str, v: f64| crate::model::Score {
+            reviewer: None,
             id: format!("s-{span_id}"),
             target: crate::ScoreTarget::Span(span_id.to_string()),
             name: "faithfulness".into(),
@@ -3772,7 +4918,9 @@ mod tests {
         assert!(body["error"].is_object(), "read-only by default: {body}");
 
         let (store, _dir) = test_store();
-        let app = router(store.clone()).layer(axum::Extension(crate::mcp::Access { writes: true }));
+        let app = router(store.clone()).layer(axum::Extension(crate::mcp::Grant::from(
+            crate::mcp::Access::READ_ONLY.grant(crate::mcp::Scope::Scores),
+        )));
         let resp = app.oneshot(post_mcp_req(call, None, None)).await.unwrap();
         let body: Json2 = serde_json::from_slice(
             &axum::body::to_bytes(resp.into_body(), 1 << 20)
@@ -3879,5 +5027,169 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(store.list_scores(10).unwrap().is_empty());
+    }
+
+    // ---- the metrics door (`POST /v1/metrics`) ----
+
+    fn metrics_store_in(dir: &std::path::Path) -> Store {
+        Store::open(
+            dir,
+            StoreConfig {
+                compact_interval: None,
+                metrics: Some(crate::mstore::MetricsConfig::default()),
+                ..StoreConfig::default()
+            },
+        )
+        .unwrap()
+    }
+
+    /// One allowed gauge and one off the allowlist, stamped `time_ns`.
+    fn metrics_json(time_ns: u64) -> String {
+        format!(
+            r#"{{"resourceMetrics":[{{"resource":{{"attributes":[{{"key":"service.name","value":{{"stringValue":"vllm"}}}}]}},
+              "scopeMetrics":[{{"metrics":[
+                {{"name":"vllm:num_requests_running","gauge":{{"dataPoints":[{{"timeUnixNano":"{time_ns}","asDouble":3}}]}}}},
+                {{"name":"process_resident_memory_bytes","gauge":{{"dataPoints":[{{"timeUnixNano":"{time_ns}","asDouble":1}}]}}}}
+              ]}}]}}]}}"#
+        )
+    }
+
+    #[tokio::test]
+    async fn the_metrics_door_takes_otlp_json_and_protobuf_into_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = metrics_store_in(dir.path());
+        // One timestamp for both exports: two would straddle a minute a second after it turns.
+        let t = crate::mstore::now_unix_nano() - 1_000_000_000;
+        let resp = router(store.clone())
+            .oneshot(post_json("/v1/metrics", &metrics_json(t)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            &body_bytes(resp).await[..],
+            b"{}",
+            "a policy drop is still full success"
+        );
+
+        let pb: ExportMetricsServiceRequest =
+            decode_body(true, metrics_json(t).as_bytes()).unwrap();
+        let resp = router(store.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/metrics")
+                    .header(header::CONTENT_TYPE, CT_PROTOBUF)
+                    .body(Body::from(pb.encode_to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let reply = ExportMetricsServiceResponse::decode(body_bytes(resp).await).unwrap();
+        assert_eq!(reply.partial_success, None);
+
+        let m = store.metrics_store().expect("the store is on");
+        let closed = m.close_all().unwrap();
+        assert_eq!(
+            (closed.blocks_written, closed.rows_written),
+            (1, 1),
+            "one stream, one minute"
+        );
+
+        let resp = router(store).oneshot(get("/metrics")).await.unwrap();
+        let text = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+        assert!(
+            text.contains(r#"evald_metric_points_total{outcome="accepted"} 2"#),
+            "{text}"
+        );
+        assert!(
+            text.contains(r#"evald_metric_points_total{outcome="not_allowed"} 2"#),
+            "{text}"
+        );
+        assert!(
+            text.contains("evald_metric_blocks_written_total 1"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_point_comes_back_as_partial_success_in_either_encoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = metrics_store_in(dir.path());
+        let future = crate::mstore::now_unix_nano() + 30 * 60 * 1_000_000_000;
+        let resp = router(store.clone())
+            .oneshot(post_json("/v1/metrics", &metrics_json(future)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Json2 = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+        let partial = &body["partialSuccess"];
+        assert_eq!(partial["rejectedDataPoints"].as_i64(), Some(1), "{body}");
+        assert!(
+            partial["errorMessage"]
+                .as_str()
+                .unwrap()
+                .contains("1 future"),
+            "{body}"
+        );
+
+        let pb: ExportMetricsServiceRequest =
+            decode_body(true, metrics_json(future).as_bytes()).unwrap();
+        let resp = router(store)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/metrics")
+                    .header(header::CONTENT_TYPE, CT_PROTOBUF)
+                    .body(Body::from(pb.encode_to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let reply = ExportMetricsServiceResponse::decode(body_bytes(resp).await).unwrap();
+        assert_eq!(
+            reply.partial_success.map(|p| p.rejected_data_points),
+            Some(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_metrics_door_says_why_when_the_store_is_off() {
+        // Not asked for: one-shot commands and embedded users.
+        let (store, _dir) = test_store();
+        let resp = router(store)
+            .oneshot(post_json("/v1/metrics", "{}"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let body: Json2 = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+        assert_eq!(body["code"], 12, "OTLP UNIMPLEMENTED: {body}");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap()
+                .contains("metrics store is off"),
+            "{body}"
+        );
+
+        // Asked for, on a directory still at format 1: run `evald migrate`.
+        let dir = tempfile::tempdir().unwrap();
+        crate::store::format::stamp_format(dir.path(), 1, None).unwrap();
+        let store = metrics_store_in(dir.path());
+        assert!(store.metrics_store().is_none());
+        assert!(
+            !dir.path().join("metrics").exists(),
+            "opening never migrates"
+        );
+        let resp = router(store)
+            .oneshot(post_json("/v1/metrics", "{}"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let body: Json2 = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+        assert!(
+            body["message"].as_str().unwrap().contains("evald migrate"),
+            "{body}"
+        );
     }
 }

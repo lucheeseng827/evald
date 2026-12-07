@@ -8,8 +8,10 @@
 import type { ComponentType } from "react";
 import { Overview } from "./views/Overview";
 import { Traces } from "./views/Traces";
+import { Sessions } from "./views/Sessions";
 import { Evals } from "./views/Evals";
 import { Scores } from "./views/Scores";
+import { Review } from "./views/Review";
 import { Sql } from "./views/Sql";
 import { Cost } from "./views/Cost";
 
@@ -36,8 +38,10 @@ export const GROUP_LABEL: Record<string, string> = {
 export const VIEWS: ViewDef[] = [
   { key: "overview", group: "oss", label: "Overview", icon: "gauge", title: "Overview", sub: "Local node · OTLP/HTTP receiver + durable store", ep: ["GET /v1/stats"], Component: Overview },
   { key: "traces", group: "oss", label: "Traces", icon: "list", title: "Traces", sub: "Trace list → span tree → scores · hot ∪ cold, deduped", ep: ["GET /v1/spans", "GET /v1/traces/{id}"], Component: Traces },
-  { key: "evals", group: "oss", label: "Evals", icon: "check", title: "Evals", sub: "Offline regression loop · deterministic Tier-1 + LLM-judge", ep: ["evald eval run", "GET /v1/scores"], Component: Evals },
+  { key: "sessions", group: "oss", label: "Sessions", icon: "layers", title: "Sessions", sub: "Agent sessions · trajectory columns · their traces · into a dataset", ep: ["GET /v1/sessions", "POST /v1/sql", "GET /v1/datasets", "POST /v1/datasets/{name}/items"], Component: Sessions },
+  { key: "evals", group: "oss", label: "Evals", icon: "check", title: "Evals", sub: "Eval runs · one against another, as eval compare · each item's trace one click away", ep: ["GET /v1/eval/runs", "GET /v1/eval/compare"], Component: Evals },
   { key: "scores", group: "oss", label: "Scores", icon: "spark", title: "Scores", sub: "Universal score object · eval / human / api", ep: ["GET /v1/scores"], Component: Scores },
-  { key: "sql", group: "oss", label: "SQL console", icon: "file", title: "SQL console", sub: "Read-only DataFusion over Parquet blocks ∪ hot tier", ep: ["POST /v1/sql"], Component: Sql },
+  { key: "review", group: "oss", label: "Review", icon: "users", title: "Review", sub: "Label a queue by hand · human scores eval calibrate reads", ep: ["POST /v1/review/queue", "POST /v1/review/labels"], Component: Review },
+  { key: "sql", group: "oss", label: "SQL console", icon: "file", title: "SQL console", sub: "Read-only DataFusion over Parquet blocks ∪ hot tier · saved queries", ep: ["POST /v1/sql", "GET /v1/queries", "PUT /v1/queries/{name}"], Component: Sql },
   { key: "cost", group: "oss", label: "Cost", icon: "activity", title: "Cost", sub: "Token + spend attribution across the store", ep: ["POST /v1/sql"], Component: Cost },
 ];

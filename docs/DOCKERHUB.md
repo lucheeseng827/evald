@@ -15,28 +15,7 @@ exporter at `:4318`; it normalizes each span, keeps it in a durable local store,
 serves the UI, SQL, and eval/CI surfaces off the same data. No collector, no external
 database, no Python.
 
-```
-   SOURCES                     EVALD                    STORE            CONSUMERS
-   (emit OTLP spans)           (this image)             (local, durable) (read + gate)
-
- ┌──────────────┐
- │ LLM app      │  OTel SDK ─┐
- │ (SDK export) │            │
- └──────────────┘            │
- ┌──────────────┐            │      ┌─────────────┐    ┌──────────────────┐
- │ Agent /      │  spans ────┼────▶ │  WAL (redb) │    │ Embedded UI      │
- │ framework    │  traces    │      │  (durable)  │──▶ │ (trace → tree →  │
- └──────────────┘            │      └──────┬──────┘    │  scores)         │
- ┌──────────────┐    ┌───────┴──────┐      │           └──────────────────┘
- │ OTel         │ ─▶ │    evald     │ ◀────┘    ┌────▶ │ SQL / query API  │
- │ Collector    │    │ ingest·norm  │      ┌─────────┐ │ (DataFusion)     │
- └──────────────┘    │ ·store·eval  │─────▶│ Parquet │ └──────────────────┘
-                     └──────┬───────┘      │ blocks  │ ┌──────────────────┐
-   POST /v1/traces          │  scores ────▶│ ∪ scores│─│ eval run/compare │
-   (protobuf · OTLP-JSON)   │              └─────────┘ │ (CI regression   │
-                            └──────────────────────────│  gate, exit ≠ 0) │
-                                                        └──────────────────┘
-```
+![evald receives OTLP spans from LLM apps, agent frameworks or an OTel Collector, writes them durably to a redb WAL and Parquet blocks with scores attached, and serves an embedded UI, a DataFusion SQL API and eval run/compare that fails CI on a regression.](https://mancube.net/assets/dockerhub/evald.svg)
 
 - **Upstream** — anything that speaks OTLP/OpenInference: an app's OTel SDK, an agent
   framework's tracer, or an OTel Collector fanning out. `evald` *is* the receiver
@@ -52,6 +31,7 @@ database, no Python.
 | Tag | Notes |
 |---|---|
 | `latest` | newest stable release |
+| `0.6.0` | from a failure back to a test: datasets cut from what failed, agent sessions judged on what they did, the `categorical` rail labelling failures by kind, PR feedback from CI, monitors, a review queue, MCP writes for coding agents, backup/restore and export; the LLM-serving metrics store (`POST /v1/metrics`, on-disk format 2 after `evald migrate`); price table refreshed |
 | `0.5.1` | fixes: `eval compare` no longer reads rounding noise as a variance, a symmetric bootstrap interval, `evald latency`'s server table, duplicate online-eval judges refused, the Helm ServiceMonitor; price table refreshed |
 | `0.5.0` | "your models" and "sovereign by proof": judge endpoints for a team's own vLLM / Ollama / llama.cpp server, `evald judge probe`, online sampled evals (`serve --online-eval`), vLLM request spans, one egress door with a ledger and `--offline`, model provenance, `evald replay` and non-inferiority `eval compare`, multilingual evals, an air-gap bundle, a single-node Helm chart, `judge` built in with `--build-arg FEATURES=judge`, a refreshed price table |
 | `0.4.0` | "plugs in": OTLP logs ingest, Claude Code / Codex / Gemini CLI sessions (`evald connect`, `evald sessions`), tested framework recipes, a read-only MCP server, `serve` as the image default on both ports into `/data`, exit code `2` when evald cannot run, cosign-signed images with SBOM, a price table that prices Claude 5.5 |

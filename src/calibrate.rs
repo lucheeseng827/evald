@@ -23,8 +23,11 @@
 //! - **Repeat stability** ([`Stability`]): the same judge on the same items over N runs (made
 //!   with `eval run --no-cache`), matched by item id. How often the verdict held, how far the
 //!   scores moved, and Fleiss' kappa over the verdicts.
+//! - **Reviewer agreement** ([`ReviewerAgreement`]): with labels from two or more reviewers
+//!   (`evald review`), how often they gave the same verdict, chance-corrected: Cohen's kappa for
+//!   two, Fleiss' for more. A target's human value is the mean of its reviewers' newest labels.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::{ScoreSource, ScoreTarget, Store, StoreConfig};
@@ -288,22 +291,36 @@ pub fn stability(
     }))
 }
 
+/// Human labels by target key, then by reviewer (`""` for a label that names none).
+pub type HumanLabels = BTreeMap<String, BTreeMap<String, f64>>;
+
 /// Pair a judge's scores with human annotations on the same target, reading from the store.
 ///
 /// For each span/trace target, takes the **newest** judge score (`source = Eval`, `name =
-/// judge`) and the newest human score (`source = Human`; when `human_name` is given, only that
-/// name) — both must carry a numeric value — and pairs their values. `Run`-targeted scores
-/// (the per-evaluator aggregates) are skipped: calibration is a per-item comparison, and a
-/// human never annotates a run aggregate.
+/// judge`) and the newest human score of each reviewer (`source = Human`; when `human_name` is
+/// given, only that name) — both must carry a numeric value — and pairs the judge's value with
+/// the mean of the reviewers'. Labels that name no reviewer count as one reviewer, so without
+/// reviewers the newest human score is the one paired. `Run`-targeted scores (the per-evaluator
+/// aggregates) are skipped: calibration is a per-item comparison, and a human never annotates
+/// a run aggregate.
 pub fn collect_pairs(
     store: &Store,
     judge: &str,
     human_name: Option<&str>,
 ) -> std::io::Result<Vec<(f64, f64)>> {
+    Ok(collect_labels(store, judge, human_name)?.0)
+}
+
+/// [`collect_pairs`], and the human labels it averaged, by target and reviewer.
+pub fn collect_labels(
+    store: &Store,
+    judge: &str,
+    human_name: Option<&str>,
+) -> std::io::Result<(Vec<(f64, f64)>, HumanLabels)> {
     // `list_scores` is newest-first, so the first value we see per target IS the newest.
     let all = store.list_scores(usize::MAX)?;
     let mut judge_by_target: BTreeMap<String, f64> = BTreeMap::new();
-    let mut human_by_target: BTreeMap<String, f64> = BTreeMap::new();
+    let mut human_by_target: HumanLabels = BTreeMap::new();
     for s in all {
         if matches!(s.target, ScoreTarget::Run(_)) {
             continue; // aggregates, not per-item — never paired
@@ -315,7 +332,11 @@ pub fn collect_pairs(
                 judge_by_target.entry(key).or_insert(v);
             }
             ScoreSource::Human if human_name.is_none_or(|h| h == s.name) => {
-                human_by_target.entry(key).or_insert(v);
+                human_by_target
+                    .entry(key)
+                    .or_default()
+                    .entry(s.reviewer.unwrap_or_default())
+                    .or_insert(v);
             }
             _ => {}
         }
@@ -323,9 +344,80 @@ pub fn collect_pairs(
     // Inner join on the target key (BTreeMap ⇒ deterministic order).
     let pairs = judge_by_target
         .iter()
-        .filter_map(|(key, &jv)| human_by_target.get(key).map(|&hv| (jv, hv)))
+        .filter_map(|(key, &jv)| {
+            let by = human_by_target.get(key)?;
+            Some((jv, by.values().sum::<f64>() / by.len() as f64))
+        })
         .collect();
-    Ok(pairs)
+    Ok((pairs, human_by_target))
+}
+
+/// How well two or more named reviewers agree on the targets they all labelled.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReviewerAgreement {
+    pub reviewers: Vec<String>,
+    /// Targets every reviewer labelled: the ones measured.
+    pub targets: usize,
+    pub cut: f64,
+    /// Share of those on which every reviewer gave the same verdict (label ≥ `cut`).
+    pub observed: f64,
+    /// Cohen's kappa for two reviewers, Fleiss' for more; `None` when it is undefined (one
+    /// verdict throughout, or no target labelled by all).
+    pub kappa: Option<f64>,
+}
+
+/// [`ReviewerAgreement`] over the named reviewers in `labels`; `None` with fewer than two.
+pub fn reviewer_agreement(labels: &HumanLabels, cut: f64) -> Option<ReviewerAgreement> {
+    let reviewers: Vec<String> = labels
+        .values()
+        .flat_map(|by| by.keys())
+        .filter(|r| !r.is_empty())
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if reviewers.len() < 2 {
+        return None;
+    }
+    let verdicts: Vec<Vec<bool>> = labels
+        .values()
+        .filter_map(|by| {
+            reviewers
+                .iter()
+                .map(|r| by.get(r).map(|&v| v >= cut))
+                .collect()
+        })
+        .collect();
+    let same = verdicts
+        .iter()
+        .filter(|v| v.iter().all(|&x| x == v[0]))
+        .count();
+    let kappa = if verdicts.is_empty() {
+        None
+    } else if reviewers.len() == 2 {
+        let pairs: Vec<(bool, bool)> = verdicts.iter().map(|v| (v[0], v[1])).collect();
+        crate::stats::cohen_kappa(&pairs)
+    } else {
+        let counts: Vec<Vec<u64>> = verdicts
+            .iter()
+            .map(|v| {
+                let pass = v.iter().filter(|&&x| x).count() as u64;
+                vec![pass, v.len() as u64 - pass]
+            })
+            .collect();
+        crate::stats::fleiss_kappa(&counts)
+    };
+    Some(ReviewerAgreement {
+        reviewers,
+        targets: verdicts.len(),
+        cut,
+        observed: if verdicts.is_empty() {
+            0.0
+        } else {
+            same as f64 / verdicts.len() as f64
+        },
+        kappa,
+    })
 }
 
 /// `evald eval calibrate` — measure a judge against the paired human labels in `data_dir`.
@@ -355,8 +447,9 @@ pub fn calibrate_command(
     )
     .map_err(|e| anyhow::anyhow!("opening store at {}: {e}", data_dir.display()))?;
 
-    let pairs =
-        collect_pairs(&store, judge, human).map_err(|e| anyhow::anyhow!("reading scores: {e}"))?;
+    let (pairs, labels) =
+        collect_labels(&store, judge, human).map_err(|e| anyhow::anyhow!("reading scores: {e}"))?;
+    let reviewers = reviewer_agreement(&labels, cut);
 
     if !runs.is_empty() {
         anyhow::ensure!(
@@ -397,14 +490,22 @@ pub fn calibrate_command(
                 pairs.len()
             );
             println!(
-                "  Annotate the same spans the judge scored (e.g. POST /v1/span_annotations), then re-run."
+                "  Label the same spans the judge scored (evald review, or POST \
+                 /v1/span_annotations), then re-run."
             );
+            if let Some(r) = &reviewers {
+                println!("Reviewers:");
+                print_reviewers(r);
+            }
             Ok(true)
         }
         Some(c) => {
             print_calibration(judge, human, &c, alpha, threshold);
             if let Some(a) = pass_fail_agreement(&pairs, cut) {
                 print_agreement(&a);
+            }
+            if let Some(r) = &reviewers {
+                print_reviewers(r);
             }
             let gate_fails = fail_on_divergence && c.recalibrate;
             Ok(!gate_fails)
@@ -426,6 +527,31 @@ fn print_agreement(a: &Agreement) {
         a.n,
         a.cut,
         kappa_cell(a.kappa)
+    );
+}
+
+fn print_reviewers(r: &ReviewerAgreement) {
+    let method = if r.reviewers.len() == 2 {
+        "Cohen's"
+    } else {
+        "Fleiss'"
+    };
+    println!(
+        "  reviewers           : {} (the human value is their mean label)",
+        r.reviewers.join(", ")
+    );
+    if r.targets == 0 {
+        println!("  reviewer agreement  : no target was labelled by all of them");
+        return;
+    }
+    println!(
+        "  reviewer agreement  : {:.1}% of {} target{} labelled by all at label \u{2265} {:.2}; \
+         {method} \u{03ba} {}",
+        r.observed * 100.0,
+        r.targets,
+        if r.targets == 1 { "" } else { "s" },
+        r.cut,
+        kappa_cell(r.kappa)
     );
 }
 
@@ -591,6 +717,7 @@ mod tests {
 
     fn human_score(target: ScoreTarget, name: &str, v: f64, ts: u64) -> Score {
         Score {
+            reviewer: None,
             id: format!("h:{}:{ts}", target.key()),
             target,
             name: name.to_string(),
@@ -607,6 +734,7 @@ mod tests {
 
     fn judge_score(target: ScoreTarget, name: &str, v: f64, ts: u64) -> Score {
         Score {
+            reviewer: None,
             id: format!("j:{}:{ts}", target.key()),
             target,
             name: name.to_string(),
@@ -711,6 +839,89 @@ mod tests {
         assert_eq!(any, vec![(0.8, 0.1)], "unfiltered takes bob (newest)");
     }
 
+    fn reviewed(target: ScoreTarget, reviewer: &str, v: f64, ts: u64) -> Score {
+        let mut s = human_score(target, "correct", v, ts);
+        s.id = format!("h:{}:{reviewer}:{ts}", s.target.key());
+        s.reviewer = Some(reviewer.into());
+        s
+    }
+
+    #[tokio::test]
+    async fn each_reviewer_counts_once_and_the_human_value_is_their_mean() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            dir.path(),
+            StoreConfig {
+                compact_interval: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let a = || ScoreTarget::Span("a".into());
+        store
+            .put_scores(&[
+                judge_score(a(), "j", 0.9, 1),
+                reviewed(a(), "alice", 0.0, 1),
+                reviewed(a(), "alice", 1.0, 5), // alice changed her mind: this one counts
+                reviewed(a(), "bob", 0.0, 3),
+            ])
+            .unwrap();
+        let (pairs, labels) = collect_labels(&store, "j", Some("correct")).unwrap();
+        assert_eq!(pairs, vec![(0.9, 0.5)], "the mean of alice's 1 and bob's 0");
+        assert_eq!(
+            labels["span:a"],
+            BTreeMap::from([("alice".to_string(), 1.0), ("bob".to_string(), 0.0)])
+        );
+    }
+
+    #[test]
+    fn two_reviewers_agree_by_cohen_and_more_by_fleiss() {
+        let labels = |rows: &[(&str, &[(&str, f64)])]| -> HumanLabels {
+            rows.iter()
+                .map(|(t, by)| {
+                    (
+                        t.to_string(),
+                        by.iter().map(|(r, v)| (r.to_string(), *v)).collect(),
+                    )
+                })
+                .collect()
+        };
+        let two = labels(&[
+            ("t1", &[("alice", 1.0), ("bob", 1.0)]),
+            ("t2", &[("alice", 1.0), ("bob", 0.0)]),
+            ("t3", &[("alice", 0.0), ("bob", 0.0)]),
+            ("t4", &[("alice", 0.0), ("bob", 0.0), ("", 1.0)]),
+            ("t5", &[("alice", 1.0)]), // only alice: left out
+        ]);
+        let a = reviewer_agreement(&two, 0.5).unwrap();
+        assert_eq!(
+            a.reviewers,
+            ["alice", "bob"],
+            "a label with no reviewer is not one"
+        );
+        assert_eq!(a.targets, 4);
+        assert_eq!(a.observed, 0.75);
+        // p_o 0.75; alice passes 1/2, bob 1/4 ⇒ p_e = 0.5·0.25 + 0.5·0.75 = 0.5; κ = 0.5.
+        assert!((a.kappa.unwrap() - 0.5).abs() < 1e-12, "{a:?}");
+
+        let three = labels(&[
+            ("t1", &[("alice", 1.0), ("bob", 1.0), ("carol", 1.0)]),
+            ("t2", &[("alice", 1.0), ("bob", 0.0), ("carol", 1.0)]),
+            ("t3", &[("alice", 0.0), ("bob", 0.0), ("carol", 0.0)]),
+            ("t4", &[("alice", 0.0), ("bob", 0.0), ("carol", 1.0)]),
+        ]);
+        let a = reviewer_agreement(&three, 0.5).unwrap();
+        assert_eq!((a.targets, a.observed), (4, 0.5));
+        let want = crate::stats::fleiss_kappa(&[vec![3, 0], vec![2, 1], vec![0, 3], vec![1, 2]]);
+        assert_eq!(a.kappa, want);
+
+        let one = labels(&[("t1", &[("alice", 1.0), ("", 0.0)])]);
+        assert_eq!(reviewer_agreement(&one, 0.5), None);
+        let apart = labels(&[("t1", &[("alice", 1.0)]), ("t2", &[("bob", 1.0)])]);
+        let a = reviewer_agreement(&apart, 0.5).unwrap();
+        assert_eq!((a.targets, a.kappa), (0, None));
+    }
+
     #[test]
     fn agreement_is_chance_corrected() {
         // 50 pairs laid out as the classic table: both pass 20, judge-only 5, human-only 10,
@@ -743,6 +954,7 @@ mod tests {
             evaluator: "judge_x".into(),
             items: vals.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
             unkeyed: 0,
+            ..Default::default()
         }
     }
 

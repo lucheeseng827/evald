@@ -1,0 +1,27 @@
+# Online session evals: `evald serve --online-eval examples/eval/online-sessions.yaml` (build with
+# `--features judge`). Judges a sample of the live agent sessions evald ingests, each once, after
+# it has gone quiet, and writes the scores on the sessions. Ingest never waits on the judge.
+# See docs/CONFIG.md § Online sampled evals for every key.
+
+endpoints:
+  - name: judge-box
+    api: openai-chat
+    base_url: http://judge-box:8000/v1      # vLLM, Ollama, llama.cpp server, TGI
+    max_in_flight: 1
+
+judges:
+  - rail: goal_completion                  # did the session achieve what it was asked?
+    endpoint: judge-box
+    model: Qwen/Qwen2.5-7B-Instruct
+  - rail: tool_selection                   # were its tool choices sound? names the worst one
+    endpoint: judge-box
+    model: Qwen/Qwen2.5-7B-Instruct
+
+sample: session            # the unit is a session (`session.id`), not a model call
+idle_secs: 300             # judged once no span of it has arrived for 5 minutes
+sample_rate: 0.1           # 10 % of the sessions...
+always:
+  errors: true             # ...plus every session in which a model call errored
+  cost_usd_over: 1.00      # ...and every session whose model calls cost at least this
+daily_token_cap: 2000000
+queue: 256                 # closed sessions waiting for the judge before new ones are shed

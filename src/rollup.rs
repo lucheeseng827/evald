@@ -318,6 +318,7 @@ pub fn as_scores(trace_id: &str, rolled: &[RolledScore], ts_unix_nano: u64) -> V
         .iter()
         .filter(|r| !r.measured)
         .map(|r| Score {
+            reviewer: None,
             id: format!("rollup:{trace_id}:{}", r.name),
             target: ScoreTarget::Trace(trace_id.to_string()),
             name: r.name.clone(),
@@ -452,6 +453,7 @@ mod tests {
 
     fn span_score(span_id: &str, name: &str, value: f64) -> Score {
         Score {
+            reviewer: None,
             id: format!("{span_id}-{name}"),
             target: ScoreTarget::Span(span_id.to_string()),
             name: name.to_string(),

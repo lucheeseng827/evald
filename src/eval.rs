@@ -37,7 +37,12 @@ use crate::{DataType, Score, ScoreSource, ScoreTarget, Store, StoreConfig};
 /// One dataset row (JSONL). `output` is the actual text to score; `expected_output` is
 /// the reference for comparison evaluators; `span_id`/`trace_id` (optional) say where to
 /// attach the per-item score so it surfaces on the trace.
+///
+/// An item may instead name a stored session (`session_id`) or trace (`trace_id`) and leave out
+/// `output`: `eval run` then reads what that session or trace did ([`crate::trajectory`]) and
+/// scores its final answer. `output` is required otherwise, so a misspelt key is still an error.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(try_from = "RawItem")]
 pub struct DatasetItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -50,39 +55,106 @@ pub struct DatasetItem {
     pub span_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trace_id: Option<String>,
+    /// The agent session this item scores, as a whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     /// Retrieved context passages (RAG) — the grounding for `faithfulness` / `hallucination`
     /// judge rails. Absent for non-RAG datasets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<serde_json::Value>,
+    /// What the named session or trace did, read from the store by `eval run`
+    /// ([`crate::trajectory::attach`]). Never part of the dataset itself.
+    #[serde(skip)]
+    pub trajectory: Option<std::sync::Arc<crate::trajectory::Trajectory>>,
+}
+
+/// A dataset line as written, before [`DatasetItem`] checks that it has an output or names
+/// where to read one.
+#[derive(Deserialize)]
+struct RawItem {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    input: Option<String>,
+    #[serde(default)]
+    output: Option<String>,
+    #[serde(default)]
+    expected_output: Option<String>,
+    #[serde(default)]
+    span_id: Option<String>,
+    #[serde(default)]
+    trace_id: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    context: Option<Vec<String>>,
+    #[serde(default)]
+    metadata: Option<serde_json::Value>,
+}
+
+/// True when an item field names something: present and not empty. An empty id names nothing,
+/// everywhere an item is read.
+pub(crate) fn named(v: &Option<String>) -> bool {
+    v.as_deref().is_some_and(|s| !s.is_empty())
+}
+
+impl TryFrom<RawItem> for DatasetItem {
+    type Error = String;
+    fn try_from(r: RawItem) -> Result<Self, String> {
+        let output = match r.output {
+            Some(o) => o,
+            None if named(&r.session_id) || named(&r.trace_id) => String::new(),
+            None => {
+                return Err("missing field `output` (an item without one names the \
+                            `session_id` or `trace_id` to read it from)"
+                    .into())
+            }
+        };
+        Ok(DatasetItem {
+            id: r.id,
+            input: r.input,
+            output,
+            expected_output: r.expected_output,
+            span_id: r.span_id,
+            trace_id: r.trace_id,
+            session_id: r.session_id,
+            context: r.context,
+            metadata: r.metadata,
+            trajectory: None,
+        })
+    }
 }
 
 impl DatasetItem {
-    /// Where a per-item score attaches: the span (most specific), else the trace, else
-    /// the run.
+    /// Where a per-item score attaches: the span (most specific), else the trace, else the
+    /// session, else the run.
     fn target(&self, run_id: &str) -> ScoreTarget {
         if let Some(s) = self.span_id.as_deref().filter(|s| !s.is_empty()) {
             ScoreTarget::Span(s.to_string())
         } else if let Some(t) = self.trace_id.as_deref().filter(|t| !t.is_empty()) {
             ScoreTarget::Trace(t.to_string())
+        } else if let Some(s) = self.session_id.as_deref().filter(|s| !s.is_empty()) {
+            ScoreTarget::Session(s.to_string())
         } else {
             ScoreTarget::Run(run_id.to_string())
         }
     }
 
     /// What identifies this item across runs, so two runs' scores on it can be paired: its
-    /// `id`, else its span, else its trace. `None` for an item with none of them.
+    /// `id`, else its span, else its trace, else its session. `None` for an item with none.
     pub fn key(&self) -> Option<&str> {
-        [&self.id, &self.span_id, &self.trace_id]
+        [&self.id, &self.span_id, &self.trace_id, &self.session_id]
             .into_iter()
             .find_map(|k| k.as_deref().filter(|k| !k.is_empty()))
     }
 
-    /// True if this item points at a concrete span/trace to attach scores to.
-    fn has_span_or_trace(&self) -> bool {
-        self.span_id.as_deref().is_some_and(|s| !s.is_empty())
-            || self.trace_id.as_deref().is_some_and(|t| !t.is_empty())
+    /// True if this item points at a concrete span, trace or session to attach scores to.
+    fn has_target(&self) -> bool {
+        [&self.span_id, &self.trace_id, &self.session_id]
+            .into_iter()
+            .any(named)
     }
 }
 
@@ -105,6 +177,7 @@ pub fn load_dataset(path: &Path) -> anyhow::Result<Vec<DatasetItem>> {
 
 /// The eval run config (YAML): which dataset, which evaluators, and the pass thresholds. An
 /// unknown top-level key is an error rather than silently ignored.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EvalConfig {
@@ -129,6 +202,10 @@ pub struct EvalConfig {
     /// a verdict per value). Unset: `language`, `route` and `task`.
     #[serde(default)]
     pub slice_by: Option<Vec<String>>,
+    /// What the run's judge calls may spend ([`crate::budget`]): a run that reaches it stops,
+    /// and `eval run --resume` continues it. `--max-calls` and `--max-cost-usd` override it.
+    #[serde(default)]
+    pub budget: Option<crate::budget::Budget>,
 }
 
 /// The `metadata` keys a run slices by when the config names none.
@@ -148,12 +225,20 @@ impl EvalConfig {
 pub fn load_config(path: &Path) -> anyhow::Result<EvalConfig> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("reading config {}: {e}", path.display()))?;
-    serde_yaml::from_str(&text)
-        .map_err(|e| anyhow::anyhow!("parsing config {}: {e}", path.display()))
+    let config: EvalConfig = serde_yaml::from_str(&text)
+        .map_err(|e| anyhow::anyhow!("parsing config {}: {e}", path.display()))?;
+    // A budget is checked before anything is called: a NaN cap would let every call through.
+    if let Some(budget) = &config.budget {
+        budget
+            .validate()
+            .map_err(|e| anyhow::anyhow!("config {}: {e}", path.display()))?;
+    }
+    Ok(config)
 }
 
-/// A configured evaluator. The set is FIXED (no user shell/wasm code) — the MVP
-/// constraint from PLAN.md §4.
+/// A configured evaluator, from a fixed set: a config runs no code of its own (no shell, no
+/// wasm).
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EvaluatorSpec {
@@ -234,6 +319,48 @@ pub enum EvaluatorSpec {
         #[serde(default = "default_script_min")]
         min: f64,
     },
+    /// Trajectory: the expected tools were called, by a session or trace the item names
+    /// (`crate::trajectory`). `order`: `subset` (all of them, among any others; the value is the
+    /// share found), `ordered` (in that order, among any others) or `exact` (exactly that
+    /// sequence). An item's `metadata.expected_tools` overrides `tools`. Skipped with neither.
+    ToolChoice {
+        #[serde(default)]
+        tools: Option<Vec<String>>,
+        #[serde(default)]
+        order: crate::trajectory::Order,
+    },
+    /// Trajectory: every call of a tool named in `schemas` had arguments (JSON) that validate
+    /// against that tool's JSON Schema. A call that recorded no arguments fails. The value is
+    /// the share of checked calls that were valid; skipped when no checked tool was called.
+    ToolArgs {
+        schemas: BTreeMap<String, serde_json::Value>,
+    },
+    /// Trajectory: at most `max_steps` model calls, and at most `max_tool_calls` tool calls
+    /// (either may be left out, not both).
+    StepBudget {
+        #[serde(default)]
+        max_steps: Option<usize>,
+        #[serde(default)]
+        max_tool_calls: Option<usize>,
+    },
+    /// Trajectory: the summed cost of its spans is at most `max_usd`. Skipped when no span was
+    /// priced (unpriced is not free).
+    CostBudget { max_usd: f64 },
+    /// Trajectory: from its first span's start to its last span's end in at most `max_secs`.
+    TimeBudget { max_secs: f64 },
+    /// Trajectory: no tool called with the same arguments more than `max_identical` times in a
+    /// row in one trace (default 2: a retry is fine, a third identical call is a loop).
+    Loop {
+        #[serde(default = "default_max_identical")]
+        max_identical: usize,
+    },
+    /// Trajectory: none of `tools` was called. `name*` matches every tool starting with `name`
+    /// (`mcp__github__*`).
+    ForbiddenTools { tools: Vec<String> },
+}
+
+fn default_max_identical() -> usize {
+    crate::sessions::LOOP_RUN - 1
 }
 
 fn default_script_min() -> f64 {
@@ -264,6 +391,13 @@ impl EvaluatorSpec {
             EvaluatorSpec::Cost { .. } => "cost",
             EvaluatorSpec::LanguageMatch { .. } => "language_match",
             EvaluatorSpec::Script { .. } => "script",
+            EvaluatorSpec::ToolChoice { .. } => "tool_choice",
+            EvaluatorSpec::ToolArgs { .. } => "tool_args",
+            EvaluatorSpec::StepBudget { .. } => "step_budget",
+            EvaluatorSpec::CostBudget { .. } => "cost_budget",
+            EvaluatorSpec::TimeBudget { .. } => "time_budget",
+            EvaluatorSpec::Loop { .. } => "loop",
+            EvaluatorSpec::ForbiddenTools { .. } => "forbidden_tools",
         }
     }
 
@@ -382,7 +516,76 @@ impl EvaluatorSpec {
                 );
                 Box::new(Cost { max_usd: *max_usd })
             }
+            EvaluatorSpec::ToolChoice { tools, order } => Box::new(crate::trajectory::ToolChoice {
+                tools: tools.clone(),
+                order: *order,
+            }),
+            EvaluatorSpec::ToolArgs { schemas } => {
+                Box::new(crate::trajectory::ToolArgs::compile(schemas)?)
+            }
+            EvaluatorSpec::StepBudget {
+                max_steps,
+                max_tool_calls,
+            } => {
+                anyhow::ensure!(
+                    max_steps.is_some() || max_tool_calls.is_some(),
+                    "step_budget: set max_steps (model calls), max_tool_calls, or both"
+                );
+                Box::new(crate::trajectory::StepBudget {
+                    max_steps: *max_steps,
+                    max_tool_calls: *max_tool_calls,
+                })
+            }
+            EvaluatorSpec::CostBudget { max_usd } => {
+                anyhow::ensure!(
+                    max_usd.is_finite() && *max_usd >= 0.0,
+                    "cost_budget: max_usd must be a finite value >= 0.0"
+                );
+                Box::new(crate::trajectory::CostBudget { max_usd: *max_usd })
+            }
+            EvaluatorSpec::TimeBudget { max_secs } => {
+                anyhow::ensure!(
+                    max_secs.is_finite() && *max_secs >= 0.0,
+                    "time_budget: max_secs must be a finite value >= 0.0"
+                );
+                Box::new(crate::trajectory::TimeBudget {
+                    max_secs: *max_secs,
+                })
+            }
+            EvaluatorSpec::Loop { max_identical } => {
+                anyhow::ensure!(
+                    *max_identical >= 1,
+                    "loop: max_identical is at least 1 (one call is never a loop)"
+                );
+                Box::new(crate::trajectory::Loop {
+                    max_identical: *max_identical,
+                })
+            }
+            EvaluatorSpec::ForbiddenTools { tools } => {
+                anyhow::ensure!(
+                    tools.iter().any(|t| !t.trim().is_empty()),
+                    "forbidden_tools: `tools` names no tool"
+                );
+                Box::new(crate::trajectory::ForbiddenTools {
+                    tools: tools.clone(),
+                })
+            }
         })
+    }
+
+    /// Whether this evaluator reads a trajectory (a session's or trace's tool calls) rather
+    /// than the item's text.
+    pub fn reads_trajectory(&self) -> bool {
+        matches!(
+            self,
+            EvaluatorSpec::ToolChoice { .. }
+                | EvaluatorSpec::ToolArgs { .. }
+                | EvaluatorSpec::StepBudget { .. }
+                | EvaluatorSpec::CostBudget { .. }
+                | EvaluatorSpec::TimeBudget { .. }
+                | EvaluatorSpec::Loop { .. }
+                | EvaluatorSpec::ForbiddenTools { .. }
+        )
     }
 
     /// Score one item through the same compiled evaluator the batch runner uses — the per-item entry
@@ -843,6 +1046,10 @@ pub struct EvaluatorAggregate {
     pub skipped: usize,
     pub threshold: Option<f64>,
     pub threshold_met: bool,
+    /// A categorical judge's items per label (`None` for every other evaluator). Its `mean`
+    /// and `pass_rate` are then the share of scored items that got a label, and it has no
+    /// threshold.
+    pub labels: Option<BTreeMap<String, usize>>,
 }
 
 /// The result of an eval run.
@@ -950,15 +1157,21 @@ pub(crate) fn finalize_evaluator(
         };
         values.push(outcome.value);
         match item.key() {
-            Some(k) => per_item.items.push((k.to_string(), outcome.value)),
+            Some(k) => {
+                per_item.items.push((k.to_string(), outcome.value));
+                if let Some(t) = ItemTarget::of(item) {
+                    per_item.targets.insert(k.to_string(), t);
+                }
+            }
             None => per_item.unkeyed += 1,
         }
         if outcome.passed {
             passes += 1;
         }
-        // Persist the per-item score only when it can attach to a span/trace.
-        if item.has_span_or_trace() {
+        // Persist the per-item score only when it can attach to a span, trace or session.
+        if item.has_target() {
             scores.push(Score {
+                reviewer: None,
                 id: format!("{run_id}:{name}:{idx}"),
                 target: item.target(run_id),
                 name: name.to_string(),
@@ -1003,6 +1216,7 @@ pub(crate) fn finalize_evaluator(
     // The aggregate IS a Score targeting the run — what `eval compare` reads back, with the
     // sufficient statistics for the Welch's-t significance test.
     scores.push(Score {
+        reviewer: None,
         id: format!("{run_id}:agg:{name}"),
         target: ScoreTarget::Run(run_id.to_string()),
         name: name.to_string(),
@@ -1031,6 +1245,86 @@ pub(crate) fn finalize_evaluator(
         skipped,
         threshold,
         threshold_met,
+        labels: None,
+    }
+}
+
+/// [`finalize_evaluator`] for a categorical judge: each labelled item's label as a
+/// categorical score on its span, trace or session (`str_value`, no `num_value`), and a
+/// run-targeted aggregate counting the items per label. An item the judge answered outside its
+/// categories is scored (it was judged) but stores no label: it is counted `unlabelled`. No
+/// mean is stored, so `eval compare` and a threshold have nothing to read, and the evaluator
+/// never gates.
+pub(crate) fn finalize_categorical(
+    name: &str,
+    outcomes: Vec<Option<ItemScore>>,
+    labels: Vec<Option<String>>,
+    dataset: &[DatasetItem],
+    run_id: &str,
+    ts_unix_nano: u64,
+    scores: &mut Vec<Score>,
+) -> EvaluatorAggregate {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let (mut scored, mut unlabelled) = (0usize, 0usize);
+    for (idx, ((item, outcome), label)) in dataset.iter().zip(outcomes).zip(labels).enumerate() {
+        let Some(outcome) = outcome else {
+            continue; // skipped: nothing to label
+        };
+        scored += 1;
+        let Some(label) = label else {
+            unlabelled += 1;
+            continue;
+        };
+        *counts.entry(label.clone()).or_default() += 1;
+        if item.has_target() {
+            scores.push(Score {
+                reviewer: None,
+                id: format!("{run_id}:{name}:{idx}"),
+                target: item.target(run_id),
+                name: name.to_string(),
+                num_value: None,
+                str_value: Some(label),
+                data_type: DataType::Categorical,
+                source: ScoreSource::Eval,
+                comment: outcome.comment,
+                config_id: Some(run_id.to_string()),
+                agg_stats: None,
+                ts_unix_nano,
+            });
+        }
+    }
+    let labelled = scored - unlabelled;
+    let share = if scored > 0 {
+        labelled as f64 / scored as f64
+    } else {
+        0.0
+    };
+    let summary = serde_json::json!({ "labels": counts, "unlabelled": unlabelled });
+    scores.push(Score {
+        reviewer: None,
+        id: format!("{run_id}:agg:{name}"),
+        target: ScoreTarget::Run(run_id.to_string()),
+        name: name.to_string(),
+        num_value: None,
+        str_value: Some(summary.to_string()),
+        data_type: DataType::Text,
+        source: ScoreSource::Eval,
+        comment: Some(format!(
+            "labels over {scored} item(s); {unlabelled} answered outside the categories"
+        )),
+        config_id: Some(run_id.to_string()),
+        agg_stats: None,
+        ts_unix_nano,
+    });
+    EvaluatorAggregate {
+        name: name.to_string(),
+        mean: share,
+        pass_rate: share,
+        scored,
+        skipped: dataset.len() - scored,
+        threshold: None,
+        threshold_met: true,
+        labels: Some(counts),
     }
 }
 
@@ -1052,8 +1346,51 @@ pub async fn run_command_junit(
     report_json: Option<&Path>,
     fresh: bool,
 ) -> anyhow::Result<bool> {
+    let reports = crate::report::Outputs {
+        json: report_json,
+        markdown: None,
+        stdout: false,
+    };
+    run_command_reports(config_path, data_dir, junit, reports, fresh).await
+}
+
+/// [`run_command_junit`] with every report asked for: the v1 JSON document and its Markdown
+/// rendering (`--report-markdown`), written whether the gate passes, fails or the run errors.
+pub async fn run_command_reports(
+    config_path: &Path,
+    data_dir: &Path,
+    junit: Option<&Path>,
+    reports: crate::report::Outputs<'_>,
+    fresh: bool,
+) -> anyhow::Result<bool> {
+    let options = RunOptions {
+        fresh,
+        ..RunOptions::default()
+    };
+    run_command_with(config_path, data_dir, junit, reports, &options).await
+}
+
+/// What `eval run` is told on its command line, beyond the config.
+#[derive(Debug, Clone, Default)]
+pub struct RunOptions {
+    /// `--no-cache`: judge every item again.
+    pub fresh: bool,
+    /// `--max-calls` and `--max-cost-usd`, each over the config's `budget:`.
+    pub budget: crate::budget::Budget,
+    /// `--resume`: continue this run, which stopped.
+    pub resume: Option<String>,
+}
+
+/// [`run_command_reports`] with every option `eval run` takes.
+pub async fn run_command_with(
+    config_path: &Path,
+    data_dir: &Path,
+    junit: Option<&Path>,
+    reports: crate::report::Outputs<'_>,
+    options: &RunOptions,
+) -> anyhow::Result<bool> {
     let started = std::time::Instant::now();
-    let result = run_report(config_path, data_dir, fresh).await;
+    let result = run_report(config_path, &Ctx::cli(data_dir), options).await;
     crate::junit::write_after(
         junit,
         &result,
@@ -1062,29 +1399,166 @@ pub async fn run_command_junit(
         "evald.eval.run",
         started.elapsed().as_secs_f64(),
     )?;
-    crate::report::write_after(report_json, &result, crate::report::run, "eval_run")?;
+    crate::report::write_reports(reports, &result, crate::report::run, "eval_run")?;
     result.map(|report| report.passed())
 }
 
+/// MCP's `run_eval`: `eval run` on the store the server holds. Nothing is printed: the report
+/// is handed back. With [`crate::judge::Calls::CachedOnly`] its judges make no call. The config
+/// and its dataset are read only from under `root` ([`under`]).
+pub async fn run_on(
+    store: &Store,
+    config_path: &Path,
+    calls: crate::judge::Calls,
+    root: &Path,
+) -> anyhow::Result<RunReport> {
+    let root = std::fs::canonicalize(root)
+        .map_err(|e| anyhow::anyhow!("the eval root {}: {e}", root.display()))?;
+    let config_path = under(&root, config_path)?;
+    let ctx = Ctx {
+        data_dir: store.data_dir(),
+        store: Some(store),
+        print: false,
+        calls,
+        root: Some(&root),
+    };
+    run_report(&config_path, &ctx, &RunOptions::default()).await
+}
+
+/// `path` with every symlink resolved, when that lies under `root` (itself resolved); refused,
+/// before anything reads it, when it does not. A path that does not exist is refused with the
+/// same words, so the answer tells a caller nothing about files outside the root.
+fn under(root: &Path, path: &Path) -> anyhow::Result<PathBuf> {
+    match std::fs::canonicalize(path) {
+        Ok(real) if real.starts_with(root) && real.is_file() => Ok(real),
+        _ => anyhow::bail!(
+            "{} is not a file under the eval root {} (--mcp-eval-root): run_eval reads nothing \
+             outside it",
+            path.display(),
+            root.display()
+        ),
+    }
+}
+
 /// The body of `eval run`: evaluate, persist, print, and hand back the report.
-async fn run_report(config_path: &Path, data_dir: &Path, fresh: bool) -> anyhow::Result<RunReport> {
+async fn run_report(
+    config_path: &Path,
+    ctx: &Ctx<'_>,
+    options: &RunOptions,
+) -> anyhow::Result<RunReport> {
     let config = load_config(config_path)?;
-    let dataset_path = resolve_relative(config_path, &config.dataset);
-    let dataset = load_dataset(&dataset_path)?;
+    options.budget.validate()?;
+    let mut dataset_path = resolve_relative(config_path, &config.dataset);
+    if let Some(root) = ctx.root {
+        dataset_path = under(root, &dataset_path)?;
+    }
+    let mut dataset = load_dataset(&dataset_path)?;
     anyhow::ensure!(
         !dataset.is_empty(),
         "dataset {} has no items",
         dataset_path.display()
     );
+    warn_if_manifest_stale(&dataset_path, &dataset);
+    attach_trajectories(&config, ctx, &mut dataset)?;
     check_names(&config)?;
+    // A resumed run keeps its id, and whether it reads the cache.
+    let (run_id, resumed) = match &options.resume {
+        Some(id) => {
+            anyhow::ensure!(
+                !options.fresh,
+                "--resume continues a run as it was started: a `--no-cache` run resumes as one, \
+                 without --no-cache"
+            );
+            let resumed =
+                crate::resume::resumable(&ctx.store()?, id, config.name.as_deref(), &dataset)?;
+            (id.clone(), Some(resumed))
+        }
+        None => (uuid::Uuid::new_v4().to_string(), None),
+    };
+    let fresh = resumed.as_ref().map_or(options.fresh, |r| r.fresh());
+    // A run's budget is the one it started under: a resumed run keeps the budget it stopped
+    // under (its config's, or the flags it was started with), and only a flag given now replaces
+    // a limit. The config's `budget:` is read for a new run alone.
+    let budget = match &resumed {
+        Some(r) => r.last().budget,
+        None => config.budget.unwrap_or_default(),
+    }
+    .overridden_by(options.budget);
     let run = RunInputs {
         config: &config,
         config_path,
         dataset_path: &dataset_path,
         dataset: &dataset,
-        run_id: uuid::Uuid::new_v4().to_string(),
+        run_id,
+        budget,
+        resumed: resumed.as_ref(),
     };
-    evaluate_and_store(run, data_dir, fresh, Extra::default()).await
+    evaluate_and_store(run, ctx, fresh, Extra::default()).await
+}
+
+/// Read what each item's session or trace did from the store, when the config has a trajectory
+/// evaluator or an item leaves out its `output` to be read from one. The CLI's store is opened
+/// and closed here; the run opens it again to write.
+fn attach_trajectories(
+    config: &EvalConfig,
+    ctx: &Ctx<'_>,
+    dataset: &mut [DatasetItem],
+) -> anyhow::Result<()> {
+    let wants = config
+        .evaluators
+        .iter()
+        .any(EvaluatorSpec::reads_trajectory)
+        || config.judges.iter().any(|j| j.rail.reads_trajectory())
+        // A categorical judge labels a whole session or trace by what it did.
+        || (config
+            .judges
+            .iter()
+            .any(|j| j.rail == crate::judge::Rail::Categorical)
+            && dataset.iter().any(|i| {
+                !named(&i.span_id) && (named(&i.session_id) || named(&i.trace_id))
+            }))
+        || dataset.iter().any(|i| {
+            i.output.is_empty()
+                && !named(&i.span_id)
+                && (named(&i.session_id) || named(&i.trace_id))
+        });
+    if !wants {
+        return Ok(());
+    }
+    let store = ctx.store()?;
+    let a = crate::trajectory::attach(&store, dataset)?;
+    if a.missing > 0 {
+        eprintln!(
+            "warning: {} item(s) name a session or trace with no spans in {}; trajectory \
+             evaluators skip them",
+            a.missing,
+            ctx.data_dir.display()
+        );
+    }
+    if a.truncated {
+        eprintln!(
+            "warning: a session or trace has more spans than are read for it ({} for a \
+             session's store scan, {} for one trace); its oldest spans may be missing from its \
+             trajectory",
+            crate::trajectory::SESSION_SCAN,
+            crate::trajectory::TRACE_SCAN
+        );
+    }
+    Ok(())
+}
+
+/// A dataset edited by hand after its manifest was written: the run still uses the items, but
+/// the manifest a reviewer reads no longer describes them.
+fn warn_if_manifest_stale(path: &Path, items: &[DatasetItem]) {
+    if let Ok(Some(true)) = crate::dataset::version::stale(path, items) {
+        eprintln!(
+            "warning: {} no longer matches {} (edited since it was written); `evald dataset \
+             manifest {}` refreshes it",
+            crate::dataset::version::manifest_path(path).display(),
+            path.display(),
+            path.display()
+        );
+    }
 }
 
 /// Every Tier-1 evaluator name + judge name shares one space (scores + thresholds key by
@@ -1096,7 +1570,7 @@ fn check_names(config: &EvalConfig) -> anyhow::Result<()> {
             .evaluators
             .iter()
             .map(|e| e.name().to_string())
-            .chain(config.judges.iter().map(|j| j.name()))
+            .chain(config.judges.iter().flat_map(|j| j.evaluator_names()))
         {
             anyhow::ensure!(
                 seen.insert(name.clone()),
@@ -1104,16 +1578,32 @@ fn check_names(config: &EvalConfig) -> anyhow::Result<()> {
             );
         }
     }
+    // A categorical judge gives labels, not a score: there is no mean for a threshold to hold.
+    for j in config
+        .judges
+        .iter()
+        .filter(|j| j.rail == crate::judge::Rail::Categorical)
+    {
+        anyhow::ensure!(
+            !config.thresholds.contains_key(&j.name()),
+            "threshold on {:?}: a categorical judge labels items and has no mean to gate on; \
+             count its labels with a query instead",
+            j.name()
+        );
+    }
     Ok(())
 }
 
-/// What one run evaluates: the config, its dataset (as loaded, or as replayed), and its id.
+/// What one run evaluates: the config, its dataset (as loaded, or as replayed), its id, what
+/// its judges may spend, and, for a resumed run, where it stopped.
 struct RunInputs<'a> {
     config: &'a EvalConfig,
     config_path: &'a Path,
     dataset_path: &'a Path,
     dataset: &'a [DatasetItem],
     run_id: String,
+    budget: crate::budget::Budget,
+    resumed: Option<&'a crate::resume::Resumed>,
 }
 
 /// What a run stores beyond its scores: a replay's spans (and egress) and its summary.
@@ -1123,11 +1613,49 @@ struct Extra {
     replay: Option<crate::replay::ReplaySummary>,
 }
 
+/// Where a run reads and writes its store, whether it prints its report, and whether its judges
+/// may call out.
+struct Ctx<'a> {
+    data_dir: &'a Path,
+    /// The store a caller holds open (MCP on `serve` or `evald mcp`); `None` opens `data_dir`
+    /// when the run needs it, with no compactor, as a short-lived CLI should.
+    store: Option<&'a Store>,
+    print: bool,
+    calls: crate::judge::Calls,
+    /// MCP's: the config and the dataset must lie under this directory ([`under`]).
+    root: Option<&'a Path>,
+}
+
+impl<'a> Ctx<'a> {
+    /// The CLI's: the store at `data_dir`, the report printed, the judges called.
+    fn cli(data_dir: &'a Path) -> Ctx<'a> {
+        Ctx {
+            data_dir,
+            store: None,
+            print: true,
+            calls: crate::judge::Calls::Live,
+            root: None,
+        }
+    }
+
+    fn store(&self) -> anyhow::Result<Store> {
+        if let Some(store) = self.store {
+            return Ok(store.clone());
+        }
+        let config = StoreConfig {
+            compact_interval: None,
+            ..StoreConfig::default()
+        };
+        Store::open(self.data_dir, config)
+            .map_err(|e| anyhow::anyhow!("opening store at {}: {e}", self.data_dir.display()))
+    }
+}
+
 /// Score `run.dataset` with the config's evaluators and judges, persist the scores, the
 /// manifest, the slice labels and every span, print the report, and hand it back.
 async fn evaluate_and_store(
     run: RunInputs<'_>,
-    data_dir: &Path,
+    ctx: &Ctx<'_>,
     fresh: bool,
     extra: Extra,
 ) -> anyhow::Result<RunReport> {
@@ -1137,75 +1665,130 @@ async fn evaluate_and_store(
         dataset_path,
         dataset,
         run_id,
+        budget,
+        resumed,
     } = run;
     let run_id = run_id.as_str();
     let ts = now_unix_nano();
     let (mut report, mut scores) = run_eval(config, dataset, run_id, ts)?;
+    // Each judge's calls before the run last stopped: a resumed run numbers its calls on.
+    let calls_before = resumed
+        .map(crate::resume::Resumed::calls)
+        .unwrap_or_default();
+    let spend = crate::budget::Spend::new(
+        budget,
+        resumed
+            .map(crate::resume::Resumed::spent)
+            .unwrap_or_default(),
+    );
 
     // Tier-3 judges (BYO-key, off by default) append to the SAME report + scores, so they flow
     // through the threshold gate, persistence, and `eval compare` significance like Tier-1.
     let mut judged = crate::judge::JudgeOutput::default();
     if !config.judges.is_empty() {
         let endpoints = crate::endpoint::resolve_all(&config.endpoints, &config_dir(config_path))?;
-        judged = match crate::judge::run_all_judges(
+        let kept_before = resumed.map(crate::resume::Resumed::kept);
+        let options = crate::judge::JudgeOptions {
+            fresh,
+            calls: ctx.calls,
+            // A run that may only read the cache sends nothing to count.
+            spend: (ctx.calls == crate::judge::Calls::Live).then_some(&spend),
+            kept_before: kept_before.as_ref(),
+        };
+        let scope = crate::judge::RunScope {
+            run_id,
+            ts_unix_nano: ts,
+            data_dir: ctx.data_dir,
+            thresholds: &config.thresholds,
+        };
+        judged = match crate::judge::run_judges(
             &config.judges,
             &endpoints,
             dataset,
-            run_id,
-            ts,
-            data_dir,
-            &config.thresholds,
+            scope,
             &mut scores,
-            fresh,
+            options,
         )
         .await
         {
             Ok(j) => j,
             Err(e) => {
-                // The calls made (or refused) before the failure still go in the ledger.
-                if let Some(failed) = e.downcast_ref::<crate::judge::FailedRun>() {
-                    record_egress(data_dir, &failed.egress, run_id).await;
-                }
-                return Err(e);
+                let Some(failed) = e.downcast_ref::<crate::judge::FailedRun>() else {
+                    return Err(e);
+                };
+                let stop = crate::resume::stop_record(
+                    crate::resume::StopInputs {
+                        run_id,
+                        name: config.name.as_deref(),
+                        config: config_path,
+                        dataset_path,
+                        dataset,
+                        fresh,
+                        replay: extra.replay.is_some(),
+                        budget,
+                        before: resumed,
+                        ts_unix_nano: now_unix_nano(),
+                    },
+                    failed,
+                );
+                // A replay's own calls (its spans and egress) happened, whatever the judges did.
+                let message =
+                    match record_stop(ctx, &stop, failed, &calls_before, extra.spans).await {
+                        Err(write) => format!("{write:#}"),
+                        Ok(()) => {
+                            let what = match stop.status {
+                                crate::resume::Status::Stopped => "stopped at its budget",
+                                crate::resume::Status::Failed => "failed",
+                            };
+                            format!(
+                                "eval run {run_id} {what}: {}. Its scores were not stored; {}",
+                                stop.summary(),
+                                stop.resume_hint()
+                            )
+                        }
+                    };
+                return Err(e.context(message));
             }
         };
         report.aggregates.append(&mut judged.aggregates);
     }
     // Each judge call as an `evald.judge` span, every outbound request as an `evald.egress`
     // one, and what decided this run's scores.
-    let mut judge_spans = crate::judge::call_spans(run_id, &judged.judges);
+    let mut judge_spans = crate::judge::call_spans_after(run_id, &judged.judges, &calls_before);
     judge_spans.extend(crate::egress::spans(&judged.egress, run_id));
     judge_spans.extend(extra.spans);
     scores.push(manifest_score(
         config,
         dataset_path,
-        dataset.len(),
+        dataset,
         run_id,
         ts,
         &judged.judges,
         extra.replay.as_ref(),
+        Spending {
+            budget,
+            spent: spend.spent(),
+            stops: resumed.map_or(&[], |r| r.stops.as_slice()),
+        },
     ));
     // The items' slice labels, for `eval compare --non-inferior` to give a verdict per slice.
     let slices = RunSlices::from_items(&config.slice_keys(), dataset);
     scores.extend(slices.score(run_id, ts));
 
-    // Open the store embedded (no background compactor for a short-lived CLI) and persist.
-    // Note: this takes the data-dir's redb lock, so it can't run against a live `serve`
-    // on the same dir — the CI use case runs standalone.
-    let store_config = StoreConfig {
-        compact_interval: None,
-        ..StoreConfig::default()
-    };
-    let store = Store::open(data_dir, store_config)
-        .map_err(|e| anyhow::anyhow!("opening store at {}: {e}", data_dir.display()))?;
+    // The CLI opens the store embedded (no background compactor for a short-lived CLI), which
+    // takes the data-dir's redb lock, so `eval run` can't run against a live `serve` on the same
+    // dir — the CI use case runs standalone. Over MCP the run writes to the store the server holds.
+    let store = ctx.store()?;
     store
         .ingest_batch(judge_spans, &scores)
         .await
         .map_err(|e| anyhow::anyhow!("persisting scores: {e}"))?;
 
     report.slices = slice_means(&scores, &slices);
-    print_report(&report, dataset_path);
-    print_slice_means(&report.slices);
+    if ctx.print {
+        print_report(&report, dataset_path);
+        print_slice_means(&report.slices);
+    }
     Ok(report)
 }
 
@@ -1370,7 +1953,7 @@ pub async fn replay_command(
             Ok(calls) => calls,
             Err(e) => {
                 // The calls made (or refused) before the failure still go in the ledger.
-                record_egress(data_dir, &backend.drain_egress(), &run_id).await;
+                record_egress(&Ctx::cli(data_dir), &backend.drain_egress(), &run_id).await;
                 return Err(e);
             }
         };
@@ -1393,12 +1976,14 @@ pub async fn replay_command(
             dataset_path: &dataset_path,
             dataset: &candidates,
             run_id,
+            budget: config.budget.unwrap_or_default(),
+            resumed: None,
         };
         let extra = Extra {
             spans,
             replay: Some(summary.clone()),
         };
-        let report = evaluate_and_store(run, data_dir, fresh, extra).await?;
+        let report = evaluate_and_store(run, &Ctx::cli(data_dir), fresh, extra).await?;
         crate::replay::print_summary(&summary);
         Ok(report.passed())
     }
@@ -1442,14 +2027,16 @@ pub const MANIFEST_NAME: &str = "evald.run.manifest";
 /// The run manifest: one text score on the run (`{run_id}:manifest`) recording what decided its
 /// scores, so a score can be traced to the evaluators, the judge endpoints and the weights they
 /// reported, and the evald that ran them. Every per-item score's id starts with the run id.
+#[allow(clippy::too_many_arguments)]
 fn manifest_score(
     config: &EvalConfig,
     dataset: &Path,
-    items: usize,
+    items: &[DatasetItem],
     run_id: &str,
     ts_unix_nano: u64,
     judges: &[crate::judge::JudgeSummary],
     replay: Option<&crate::replay::ReplaySummary>,
+    spending: Spending<'_>,
 ) -> Score {
     let manifest = serde_json::json!({
         "manifest_version": 1,
@@ -1457,13 +2044,29 @@ fn manifest_score(
         "run_id": run_id,
         "name": config.name,
         "dataset": dataset.display().to_string(),
-        "items": items,
+        "items": items.len(),
+        // The items as scored, and the test cases alone (crate::dataset::version): two runs on
+        // the same cases compare; on different cases their deltas mix the system and the data.
+        "dataset_hash": crate::dataset::version::dataset_hash(items),
+        "cases_hash": crate::dataset::version::cases_hash(items),
         "evaluators": config.evaluators.iter().map(|e| e.name().to_string()).collect::<Vec<_>>(),
         "judges": judges.iter().map(crate::judge::JudgeSummary::manifest_entry).collect::<Vec<_>>(),
         // A replay run's outputs came from this endpoint, not from the dataset.
         "replay": replay,
+        // What the judges were allowed and what they spent, over the run's resumes; and each
+        // time the run stopped before it finished.
+        "budget": spending.budget,
+        "spent": spending.spent,
+        "stops": spending.stops.iter().map(|s| serde_json::json!({
+            "stop": s.stop,
+            "status": s.status,
+            "reason": s.reason,
+            "ts_unix_nano": s.ts_unix_nano,
+            "spent": s.spent,
+        })).collect::<Vec<_>>(),
     });
     Score {
+        reviewer: None,
         id: format!("{run_id}:manifest"),
         target: ScoreTarget::Run(run_id.to_string()),
         name: MANIFEST_NAME.to_string(),
@@ -1476,6 +2079,13 @@ fn manifest_score(
         agg_stats: None,
         ts_unix_nano,
     }
+}
+
+/// What a run's judges were allowed, spent, and stopped at, for its manifest.
+struct Spending<'a> {
+    budget: crate::budget::Budget,
+    spent: crate::budget::Spent,
+    stops: &'a [crate::resume::Stop],
 }
 
 /// A run's manifest ([`manifest_score`]), or `None` for a run written before manifests were.
@@ -1506,6 +2116,38 @@ pub struct JudgeChange {
     pub what: &'static str,
     pub a: Option<String>,
     pub b: Option<String>,
+}
+
+/// Two runs scored on different test cases: each run's dataset, its test cases' hash and its
+/// item count, as their manifests recorded them.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DatasetChange {
+    pub dataset_a: Option<String>,
+    pub dataset_b: Option<String>,
+    pub cases_a: String,
+    pub cases_b: String,
+    pub items_a: Option<u64>,
+    pub items_b: Option<u64>,
+}
+
+/// Whether two runs' manifests record different test cases. `None` when they match, or when a
+/// run predates the hash (written before 0.6): there is nothing to compare then.
+pub fn dataset_change(a: &serde_json::Value, b: &serde_json::Value) -> Option<DatasetChange> {
+    let cases = |m: &serde_json::Value| m.get("cases_hash")?.as_str().map(str::to_string);
+    let (cases_a, cases_b) = (cases(a)?, cases(b)?);
+    if cases_a == cases_b {
+        return None;
+    }
+    let path = |m: &serde_json::Value| m.get("dataset")?.as_str().map(str::to_string);
+    let items = |m: &serde_json::Value| m.get("items")?.as_u64();
+    Some(DatasetChange {
+        dataset_a: path(a),
+        dataset_b: path(b),
+        cases_a,
+        cases_b,
+        items_a: items(a),
+        items_b: items(b),
+    })
 }
 
 /// What changed about each judge the two manifests share. A judge in only one run is already a
@@ -1561,10 +2203,21 @@ pub fn judge_changes(a: &serde_json::Value, b: &serde_json::Value) -> Vec<JudgeC
 
 /// `evald eval run --estimate` — preview the judge token usage + cost for this config WITHOUT
 /// calling any provider (Tier-1 scorers are zero-cost, so only judges are estimated).
-pub fn estimate_command(config_path: &Path, data_dir: &Path) -> anyhow::Result<()> {
+pub fn estimate_command(
+    config_path: &Path,
+    data_dir: &Path,
+    budget: crate::budget::Budget,
+) -> anyhow::Result<()> {
     let config = load_config(config_path)?;
+    let budget = config.budget.unwrap_or_default().overridden_by(budget);
+    budget.validate()?;
     let dataset_path = resolve_relative(config_path, &config.dataset);
-    let dataset = load_dataset(&dataset_path)?;
+    let mut dataset = load_dataset(&dataset_path)?;
+    // A judge of what an agent did is sized by its trajectory; an estimate creates no state, so
+    // only an existing store is read.
+    if data_dir.exists() {
+        attach_trajectories(&config, &Ctx::cli(data_dir), &mut dataset)?;
+    }
     if config.judges.is_empty() {
         println!("No judges configured — Tier-1 evaluators are zero-cost, nothing to estimate.");
         return Ok(());
@@ -1572,7 +2225,30 @@ pub fn estimate_command(config_path: &Path, data_dir: &Path) -> anyhow::Result<(
     let endpoints = crate::endpoint::resolve_all(&config.endpoints, &config_dir(config_path))?;
     let estimates = crate::judge::estimate_judges(&config.judges, &endpoints, &dataset, data_dir)?;
     print_estimate(&estimates, dataset.len());
+    print_budget_fit(budget, &estimates);
     Ok(())
+}
+
+/// Whether the estimate fits the run's budget, when it has one.
+fn print_budget_fit(budget: crate::budget::Budget, estimates: &[crate::judge::JudgeEstimate]) {
+    if budget.is_unlimited() {
+        return;
+    }
+    let calls: u64 = estimates.iter().map(|e| e.calls as u64).sum();
+    let cost: Option<f64> = estimates.iter().map(|e| e.cost_usd).sum();
+    let over_calls = budget.max_calls.is_some_and(|max| calls > max);
+    let over_cost = match (budget.max_cost_usd, cost) {
+        (Some(max), Some(cost)) => cost > max,
+        _ => false,
+    };
+    let verdict = if over_calls || over_cost {
+        "the run would stop before it finishes; `eval run --resume` continues it"
+    } else if budget.max_cost_usd.is_some() && cost.is_none() {
+        "a judge's model has no price, so max_cost_usd cannot be checked and the run is refused"
+    } else {
+        "the run fits"
+    };
+    println!("budget: {budget} — {verdict}");
 }
 
 /// Print the judge cost estimate (indicative — see the disclaimer line).
@@ -1670,6 +2346,26 @@ fn print_report(report: &RunReport, dataset_path: &Path) {
         } else {
             String::new()
         };
+        if let Some(labels) = &a.labels {
+            // A label count, not a grade: the share labelled, then the items per label.
+            println!(
+                "{:<22} {:>7} {:>10.3} {:>8} {:>10} {:>7}{}",
+                a.name, "-", a.pass_rate, a.scored, threshold, result, skipped
+            );
+            let mut by_count: Vec<_> = labels.iter().collect();
+            by_count.sort_by(|x, y| y.1.cmp(x.1).then(x.0.cmp(y.0)));
+            for (label, n) in by_count {
+                println!("  {label:<20} {n:>7}");
+            }
+            let unlabelled = a.scored - labels.values().sum::<usize>();
+            if unlabelled > 0 {
+                println!(
+                    "  {:<20} {unlabelled:>7}  (answered outside the categories)",
+                    "(unlabelled)"
+                );
+            }
+            continue;
+        }
         println!(
             "{:<22} {:>7.3} {:>10.3} {:>8} {:>10} {:>7}{}",
             a.name, a.mean, a.pass_rate, a.scored, threshold, result, skipped
@@ -1689,15 +2385,12 @@ fn print_report(report: &RunReport, dataset_path: &Path) {
 
 /// Store egress records of a run that did not finish, best-effort: the run's own error is what
 /// the caller reports.
-async fn record_egress(data_dir: &Path, records: &[crate::egress::Record], run_id: &str) {
+#[cfg(feature = "judge")]
+async fn record_egress(ctx: &Ctx<'_>, records: &[crate::egress::Record], run_id: &str) {
     if records.is_empty() {
         return;
     }
-    let store_config = StoreConfig {
-        compact_interval: None,
-        ..StoreConfig::default()
-    };
-    match Store::open(data_dir, store_config) {
+    match ctx.store() {
         Ok(store) => {
             if let Err(e) = store
                 .ingest_batch(crate::egress::spans(records, run_id), &[])
@@ -1708,6 +2401,39 @@ async fn record_egress(data_dir: &Path, records: &[crate::egress::Record], run_i
         }
         Err(e) => tracing::warn!(error = %e, "could not open the store to record the run's egress"),
     }
+}
+
+/// What a judge run that stopped leaves behind: its stop record, each call it made as an
+/// `evald.judge` span, numbered on from `calls_before` (a resumed run's earlier calls), every
+/// request it sent in the egress ledger, and a replay's own spans (`replayed`). An error when the store would not take them: the run
+/// then cannot be resumed.
+async fn record_stop(
+    ctx: &Ctx<'_>,
+    stop: &crate::resume::Stop,
+    failed: &crate::judge::FailedRun,
+    calls_before: &BTreeMap<String, u64>,
+    replayed: Vec<crate::model::NormalizedSpan>,
+) -> anyhow::Result<()> {
+    let mut spans =
+        crate::judge::call_spans_after(&stop.run_id, &failed.progress.judges, calls_before);
+    spans.extend(crate::egress::spans(&failed.egress, &stop.run_id));
+    spans.extend(replayed);
+    let written = match ctx.store() {
+        Ok(store) => store
+            .ingest_batch(spans, &[stop.score()])
+            .await
+            .map_err(anyhow::Error::from),
+        Err(e) => Err(e),
+    };
+    written.map_err(|e| {
+        anyhow::anyhow!(
+            "eval run {} stopped, and its stop record could not be written ({e:#}): it \
+                 cannot be resumed. {}",
+            stop.run_id,
+            stop.summary()
+        )
+    })?;
+    Ok(())
 }
 
 /// The score name of a run's per-item values, one per evaluator (id `{run_id}:items:{name}`).
@@ -1723,11 +2449,17 @@ pub struct ItemValues {
     pub items: Vec<(String, f64)>,
     /// Scored items with no id, span or trace: counted, never paired.
     pub unkeyed: usize,
+    /// Each keyed item's target, the span, trace or session it is, by its key, for the items
+    /// that have one: an item keyed by its own `id` keeps its span here. Empty in a run
+    /// recorded by an earlier build, and absent from its JSON then.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub targets: BTreeMap<String, ItemTarget>,
 }
 
 impl ItemValues {
     fn score(&self, run_id: &str, ts_unix_nano: u64) -> Score {
         Score {
+            reviewer: None,
             id: format!("{run_id}:items:{}", self.evaluator),
             target: ScoreTarget::Run(run_id.to_string()),
             name: ITEMS_NAME.to_string(),
@@ -1853,6 +2585,7 @@ impl RunSlices {
 
     fn score(&self, run_id: &str, ts_unix_nano: u64) -> Option<Score> {
         (!self.by.is_empty()).then(|| Score {
+            reviewer: None,
             id: format!("{run_id}:slices"),
             target: ScoreTarget::Run(run_id.to_string()),
             name: SLICES_NAME.to_string(),
@@ -1978,9 +2711,14 @@ impl CompareRow {
 pub struct CompareReport {
     pub run_a: String,
     pub run_b: String,
+    /// `--by`: the facet whose two values `run_a` and `run_b` are, when the report compares
+    /// production traffic rather than two eval runs ([`compare_facet`]).
+    pub facet: Option<String>,
     pub rows: Vec<CompareRow>,
     /// What changed about the judges between the runs ([`judge_changes`]).
     pub judge_changes: Vec<JudgeChange>,
+    /// Set when the runs were scored on different test cases ([`dataset_change`]).
+    pub dataset_change: Option<DatasetChange>,
     /// Each run's replay, when it was one ([`crate::replay::ReplaySummary`]): its cost and
     /// latency, set side by side.
     pub replay_a: Option<crate::replay::ReplaySummary>,
@@ -2163,6 +2901,37 @@ fn run_aggregates(store: &Store, run_id: &str) -> anyhow::Result<BTreeMap<String
     Ok(out)
 }
 
+/// Why `run` has no aggregate scores: it stopped before it finished (and how to resume it), or
+/// it is unknown here.
+fn unscored(store: &Store, run: &str) -> anyhow::Error {
+    match crate::resume::stops(store, run)
+        .ok()
+        .and_then(|s| s.into_iter().last())
+    {
+        Some(stop) => anyhow::anyhow!(
+            "run {run} stopped before it was scored ({}); {}",
+            stop.reason,
+            stop.resume_hint()
+        ),
+        None => anyhow::anyhow!(
+            "no aggregate scores found for run {run} — unknown run id, or its scores were never \
+             persisted"
+        ),
+    }
+}
+
+/// Whether `run` has aggregate scores to compare: `false` for an unknown run id, or one that
+/// stopped before it was scored ([`unscored_reason`] says which).
+pub fn is_scored(store: &Store, run: &str) -> anyhow::Result<bool> {
+    Ok(!run_aggregates(store, run)?.is_empty())
+}
+
+/// Why `run` cannot be compared, as `eval compare` says it: unknown here, or stopped (and how to
+/// resume it).
+pub fn unscored_reason(store: &Store, run: &str) -> String {
+    unscored(store, run).to_string()
+}
+
 /// Diff two runs' aggregates by evaluator name, attaching a Welch's-t significance verdict
 /// (p-value + `(1 − alpha)` CI on the delta) wherever both runs carried sufficient statistics.
 /// Bails if either run has no aggregate scores (an unknown id, or a run whose scores were
@@ -2177,14 +2946,11 @@ pub fn compare_runs(
     let agg_b = run_aggregates(store, run_b)?;
     let items_a = run_items(store, run_a)?;
     let items_b = run_items(store, run_b)?;
-    anyhow::ensure!(
-        !agg_a.is_empty(),
-        "no aggregate scores found for run {run_a} — unknown run id, or its scores were never persisted"
-    );
-    anyhow::ensure!(
-        !agg_b.is_empty(),
-        "no aggregate scores found for run {run_b} — unknown run id, or its scores were never persisted"
-    );
+    for (run, agg) in [(run_a, &agg_a), (run_b, &agg_b)] {
+        if agg.is_empty() {
+            return Err(unscored(store, run));
+        }
+    }
 
     let names: BTreeSet<&String> = agg_a.keys().chain(agg_b.keys()).collect();
     let rows = names
@@ -2248,9 +3014,9 @@ pub fn compare_runs(
         .collect();
 
     let (manifest_a, manifest_b) = (run_manifest(store, run_a)?, run_manifest(store, run_b)?);
-    let judge_changes = match (&manifest_a, &manifest_b) {
-        (Some(a), Some(b)) => judge_changes(a, b),
-        _ => Vec::new(),
+    let (judge_changes, dataset_change) = match (&manifest_a, &manifest_b) {
+        (Some(a), Some(b)) => (judge_changes(a, b), dataset_change(a, b)),
+        _ => (Vec::new(), None),
     };
     let replay = |m: &Option<serde_json::Value>| {
         m.as_ref()
@@ -2261,10 +3027,144 @@ pub fn compare_runs(
     Ok(CompareReport {
         run_a: run_a.to_string(),
         run_b: run_b.to_string(),
+        facet: None,
         rows,
         judge_changes,
+        dataset_change,
         replay_a: replay(&manifest_a),
         replay_b: replay(&manifest_b),
+        margin: None,
+        non_inferiority: Vec::new(),
+    })
+}
+
+/// `eval compare --by <facet> A B`: each evaluator's scores on the production traffic whose facet
+/// is `a`, against those on the traffic whose facet is `b`. The app's version by default
+/// (`--by version 1.4.0 1.5.0`), or a prompt's, or any attribute ([`crate::facet`]).
+///
+/// The scores are every numeric score stored on a span, trace or session (online evals, human
+/// labels, the API). An eval run's item scores are left out, though they attach to their items'
+/// spans: a run is compared with another run, and a replay's scores are not that traffic's. A run
+/// is known by any score stored on it (its aggregates), so one from before runs wrote a manifest
+/// is left out too. A
+/// span-scored value takes its span's facet. A trace or
+/// session takes the one value its spans carry, and is left out when they carry two. The sides
+/// are different traffic, so each evaluator is tested with Welch's test.
+pub async fn compare_facet(
+    store: &Store,
+    facet: &crate::facet::Facet,
+    a: &str,
+    b: &str,
+    alpha: f64,
+) -> anyhow::Result<CompareReport> {
+    let label = facet.label();
+    anyhow::ensure!(a != b, "--by {label}: both sides are {a:?}");
+    anyhow::ensure!(
+        a != PREVIOUS_RUN,
+        "--by {label}: `{PREVIOUS_RUN}` names an eval run; give the {label} to compare against"
+    );
+    let f = facet.sql();
+    let (lit_a, lit_b) = (crate::facet::literal(a), crate::facet::literal(b));
+    let sql = format!(
+        "WITH tagged AS ( \
+             SELECT DISTINCT trace_id, span_id, session_id, {f} AS v FROM spans \
+             WHERE {f} IS NOT NULL), \
+         traces AS ( \
+             SELECT trace_id, min(v) AS v FROM tagged GROUP BY trace_id \
+             HAVING count(DISTINCT v) = 1), \
+         sessions AS ( \
+             SELECT session_id, min(v) AS v FROM tagged WHERE session_id IS NOT NULL \
+             GROUP BY session_id HAVING count(DISTINCT v) = 1), \
+         targets AS ( \
+             SELECT 'span' AS target_type, span_id AS target_id, v FROM tagged \
+             UNION ALL SELECT 'trace' AS target_type, trace_id AS target_id, v FROM traces \
+             UNION ALL SELECT 'session' AS target_type, session_id AS target_id, v FROM sessions) \
+         SELECT sc.name AS name, t.v AS v, count(*) AS n, avg(sc.num_value) AS mean, \
+                var_samp(sc.num_value) AS variance \
+         FROM scores sc JOIN targets t \
+           ON sc.target_type = t.target_type AND sc.target_id = t.target_id \
+         WHERE t.v IN ({lit_a}, {lit_b}) AND sc.num_value IS NOT NULL \
+           AND (sc.config_id IS NULL OR sc.config_id NOT IN ( \
+               SELECT DISTINCT target_id FROM scores WHERE target_type = 'run')) \
+         GROUP BY sc.name, t.v"
+    );
+    let mut sides: [BTreeMap<String, AggStats>; 2] = Default::default();
+    for row in crate::sql::query(store, &sql, 1_000_000).await?.rows {
+        let (Some(name), Some(v), Some(n), Some(mean)) = (
+            row.get("name").and_then(|x| x.as_str()),
+            row.get("v").and_then(|x| x.as_str()),
+            row.get("n").and_then(|x| x.as_u64()),
+            row.get("mean").and_then(|x| x.as_f64()),
+        ) else {
+            continue;
+        };
+        let side = if v == a { 0 } else { 1 };
+        sides[side].insert(
+            name.to_string(),
+            AggStats {
+                n,
+                pass_count: 0,
+                mean,
+                // NULL for a single score: no spread to estimate.
+                variance: row.get("variance").and_then(|x| x.as_f64()).unwrap_or(0.0),
+            },
+        );
+    }
+    for (value, side) in [(a, &sides[0]), (b, &sides[1])] {
+        if side.is_empty() {
+            let spans = crate::sql::query(
+                store,
+                &format!(
+                    "SELECT count(*) AS n FROM spans WHERE {f} = {}",
+                    crate::facet::literal(value)
+                ),
+                1,
+            )
+            .await?
+            .rows
+            .first()
+            .and_then(|r| r.get("n").and_then(|n| n.as_u64()))
+            .unwrap_or(0);
+            anyhow::bail!(
+                "no numeric score is stored on a span, trace or session whose {label} is \
+                 {value:?} ({spans} span(s) carry it). Score that traffic first: online evals \
+                 (`serve --online-eval`), human labels (`evald review`) or the API"
+            );
+        }
+    }
+    let names: BTreeSet<&String> = sides[0].keys().chain(sides[1].keys()).collect();
+    let rows = names
+        .into_iter()
+        .map(|name| {
+            let (ea, eb) = (sides[0].get(name), sides[1].get(name));
+            let (a, b) = (ea.map(|e| e.mean), eb.map(|e| e.mean));
+            let both = ea.zip(eb);
+            CompareRow {
+                evaluator: name.clone(),
+                a,
+                b,
+                delta: a.zip(b).map(|(a, b)| b - a),
+                n_a: ea.map(|e| e.n),
+                n_b: eb.map(|e| e.n),
+                signif: both.and_then(|(x, y)| {
+                    welch_t_test(x.mean, x.variance, x.n, y.mean, y.variance, y.n, alpha)
+                }),
+                test: both.map(|_| TestUsed::Welch {
+                    why: format!("each {label} is different traffic: no item is on both sides"),
+                }),
+                bootstrap_ci: None,
+            }
+        })
+        .collect();
+    Ok(CompareReport {
+        run_a: a.to_string(),
+        run_b: b.to_string(),
+        facet: Some(label),
+        rows,
+        judge_changes: Vec::new(),
+        dataset_change: None,
+        replay_a: None,
+        replay_b: None,
         margin: None,
         non_inferiority: Vec::new(),
     })
@@ -2291,8 +3191,321 @@ pub async fn compare_command(
         alpha,
         non_inferior_margin: None,
         reprice: false,
+        same_dataset: false,
     };
     compare_command_junit(run_a, run_b, data_dir, opts, None, None).await
+}
+
+/// `eval compare previous <run>`: run A is the newest run of the same eval stored before run B.
+pub const PREVIOUS_RUN: &str = "previous";
+
+/// Run A as given, or (for [`PREVIOUS_RUN`]) the run before run B; `None` when there is none.
+async fn resolve_run_a(
+    run_a: &str,
+    run_b: &str,
+    data_dir: &Path,
+) -> anyhow::Result<Option<String>> {
+    if run_a != PREVIOUS_RUN {
+        return Ok(Some(run_a.to_string()));
+    }
+    let store = Store::open(
+        data_dir,
+        StoreConfig {
+            compact_interval: None,
+            ..StoreConfig::default()
+        },
+    )
+    .map_err(|e| anyhow::anyhow!("opening store at {}: {e}", data_dir.display()))?;
+    let previous = previous_run(&store, run_b).await?;
+    if let Some(a) = &previous {
+        eprintln!("comparing run {run_b} with the previous run of the same eval, {a}");
+    }
+    Ok(previous)
+}
+
+/// The run before `run_b` of the same eval: of the runs whose manifest names the same eval
+/// (`name`, or both unnamed), the newest written before `run_b`'s. This is what a CI job that
+/// keeps its data directory between builds compares against, with no run id to carry over.
+/// `None` when `run_b` is the first; an error when `run_b` is not in this data directory.
+pub async fn previous_run(store: &Store, run_b: &str) -> anyhow::Result<Option<String>> {
+    let sql = format!(
+        "SELECT target_id, ts_unix_nano, str_value FROM scores WHERE name = '{MANIFEST_NAME}' \
+         AND target_type = 'run'"
+    );
+    let manifests = crate::sql::query(store, &sql, 1_000_000).await?;
+    let runs: Vec<(String, u64, serde_json::Value)> = manifests
+        .rows
+        .iter()
+        .filter_map(|r| {
+            let id = r.get("target_id")?.as_str()?.to_string();
+            let ts = r.get("ts_unix_nano")?.as_u64()?;
+            let manifest = serde_json::from_str(r.get("str_value")?.as_str()?).ok()?;
+            Some((id, ts, manifest))
+        })
+        .collect();
+    let Some((_, b_ts, b)) = runs.iter().find(|(id, _, _)| id == run_b) else {
+        anyhow::bail!(
+            "run {run_b} has no manifest in this data directory, so there is no `previous` run \
+             to find: name run A"
+        );
+    };
+    let name = b.get("name").cloned().unwrap_or(serde_json::Value::Null);
+    Ok(runs
+        .iter()
+        .filter(|(id, ts, m)| {
+            id != run_b
+                && ts < b_ts
+                && m.get("name").cloned().unwrap_or(serde_json::Value::Null) == name
+        })
+        .max_by_key(|(_, ts, _)| *ts)
+        .map(|(id, _, _)| id.clone()))
+}
+
+/// One run as the console lists it (`GET /v1/eval/runs`): its manifest, and each evaluator's
+/// mean.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RunListed {
+    pub run_id: String,
+    /// The eval's `name`, when its config gives one.
+    pub name: Option<String>,
+    /// When its manifest was written.
+    pub ts_unix_nano: u64,
+    pub items: Option<u64>,
+    pub dataset: Option<String>,
+    pub dataset_hash: Option<String>,
+    /// Each evaluator's mean. Empty for a run that stopped before it was scored.
+    pub means: BTreeMap<String, f64>,
+}
+
+/// The runs in this data directory, newest first, at most `limit`: every run with a manifest.
+pub async fn list_runs(store: &Store, limit: usize) -> anyhow::Result<Vec<RunListed>> {
+    let sql = format!(
+        "SELECT target_id, ts_unix_nano, str_value FROM scores WHERE name = '{MANIFEST_NAME}' \
+         AND target_type = 'run'"
+    );
+    let manifests = crate::sql::query(store, &sql, 1_000_000).await?;
+    // A resumed run rewrites its manifest: keep the latest of each.
+    let mut latest: BTreeMap<String, RunListed> = BTreeMap::new();
+    for r in &manifests.rows {
+        let (Some(id), Some(ts)) = (
+            r.get("target_id").and_then(|v| v.as_str()),
+            r.get("ts_unix_nano").and_then(|v| v.as_u64()),
+        ) else {
+            continue;
+        };
+        let m: serde_json::Value = r
+            .get("str_value")
+            .and_then(|v| v.as_str())
+            .and_then(|t| serde_json::from_str(t).ok())
+            .unwrap_or_default();
+        if latest.get(id).is_some_and(|l| l.ts_unix_nano >= ts) {
+            continue;
+        }
+        let text = |k: &str| m.get(k).and_then(|v| v.as_str()).map(str::to_string);
+        latest.insert(
+            id.to_string(),
+            RunListed {
+                run_id: id.to_string(),
+                name: text("name"),
+                ts_unix_nano: ts,
+                items: m.get("items").and_then(|v| v.as_u64()),
+                dataset: text("dataset"),
+                dataset_hash: text("dataset_hash"),
+                means: BTreeMap::new(),
+            },
+        );
+    }
+    let mut runs: Vec<RunListed> = latest.into_values().collect();
+    runs.sort_by(|a, b| {
+        b.ts_unix_nano
+            .cmp(&a.ts_unix_nano)
+            .then_with(|| a.run_id.cmp(&b.run_id))
+    });
+    runs.truncate(limit);
+    for r in &mut runs {
+        r.means = run_aggregates(store, &r.run_id)?
+            .into_iter()
+            .map(|(name, agg)| (name, agg.mean))
+            .collect();
+    }
+    Ok(runs)
+}
+
+/// What an item is: the span, trace or session its per-item scores attach to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemTarget {
+    /// `span`, `trace` or `session`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub id: String,
+}
+
+impl ItemTarget {
+    /// The item's span, trace or session, as [`DatasetItem`]'s per-item scores target it;
+    /// `None` for an item with only its own `id`.
+    fn of(item: &DatasetItem) -> Option<ItemTarget> {
+        let (kind, id) = match item.target("") {
+            ScoreTarget::Span(id) => ("span", id),
+            ScoreTarget::Trace(id) => ("trace", id),
+            ScoreTarget::Session(id) => ("session", id),
+            ScoreTarget::Run(_) => return None,
+        };
+        Some(ItemTarget {
+            kind: kind.to_string(),
+            id,
+        })
+    }
+}
+
+/// One item both runs scored: its values and the change, `b − a`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ItemPair {
+    pub key: String,
+    pub a: f64,
+    pub b: f64,
+    pub delta: f64,
+    /// The span, trace or session the item is, as a run recorded it ([`ItemValues::targets`],
+    /// or [`indexed_targets`] for a run recorded before those were); `None` for an item known
+    /// only by its own `id`, or one whose run cannot say.
+    pub target: Option<ItemTarget>,
+}
+
+/// One evaluator's items across two runs: the pairs, worst change first, and how many items
+/// only one run scored.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct EvaluatorItems {
+    pub pairs: Vec<ItemPair>,
+    pub only_a: usize,
+    pub only_b: usize,
+}
+
+/// The targets of a run recorded before [`ItemValues::targets`] were, from its per-item scores
+/// (`by_index`, each score's target by the dataset index its id ends in) and the dataset size
+/// its manifest gives (`items`). A dataset index is the item's place in `v.items` only when the
+/// run scored every item and each had a key; then each score names its item exactly. Otherwise
+/// nothing is inferred and no item has a target: matching an item's key against the scores'
+/// targets instead would give an item known by its `id` another item's span of that name.
+fn indexed_targets(
+    v: &ItemValues,
+    items: Option<u64>,
+    by_index: Option<&BTreeMap<usize, ItemTarget>>,
+) -> BTreeMap<String, ItemTarget> {
+    let every_item = v.unkeyed == 0 && items == Some(v.items.len() as u64);
+    match by_index {
+        Some(by_index) if every_item => by_index
+            .iter()
+            .filter_map(|(i, t)| Some((v.items.get(*i)?.0.clone(), t.clone())))
+            .collect(),
+        _ => BTreeMap::new(),
+    }
+}
+
+/// Each evaluator's items across `run_a` and `run_b` (what `eval compare`'s rows aggregate),
+/// or why that evaluator's cannot be paired: the console's per-item table.
+pub async fn item_pairs(
+    store: &Store,
+    run_a: &str,
+    run_b: &str,
+) -> anyhow::Result<BTreeMap<String, Result<EvaluatorItems, String>>> {
+    let (items_a, items_b) = (run_items(store, run_a)?, run_items(store, run_b)?);
+    // Each run records its items' targets. A run recorded by an earlier build records none, so
+    // its per-item scores are read by the dataset index their ids end in ([`indexed_targets`]).
+    let mut by_index: BTreeMap<(String, String), BTreeMap<usize, ItemTarget>> = BTreeMap::new();
+    let mut manifest_items: BTreeMap<&str, Option<u64>> = BTreeMap::new();
+    if items_a
+        .values()
+        .chain(items_b.values())
+        .any(|v| v.targets.is_empty())
+    {
+        let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
+        let sql = format!(
+            "SELECT id, name, config_id, target_type, target_id FROM scores \
+             WHERE config_id IN ({}, {}) AND target_type IN ('span', 'trace', 'session')",
+            quote(run_a),
+            quote(run_b)
+        );
+        for r in crate::sql::query(store, &sql, 1_000_000).await?.rows {
+            let text = |k: &str| r.get(k).and_then(|v| v.as_str());
+            let (Some(id), Some(name), Some(run), Some(kind), Some(target)) = (
+                text("id"),
+                text("name"),
+                text("config_id"),
+                text("target_type"),
+                text("target_id"),
+            ) else {
+                continue;
+            };
+            let Some(idx) = id
+                .strip_prefix(&format!("{run}:{name}:"))
+                .and_then(|i| i.parse::<usize>().ok())
+            else {
+                continue;
+            };
+            by_index
+                .entry((run.to_string(), name.to_string()))
+                .or_default()
+                .insert(
+                    idx,
+                    ItemTarget {
+                        kind: kind.to_string(),
+                        id: target.to_string(),
+                    },
+                );
+        }
+        for run in [run_a, run_b] {
+            let items = run_manifest(store, run)?.and_then(|m| m.get("items")?.as_u64());
+            manifest_items.insert(run, items);
+        }
+    }
+    let targets = |run: &str, v: &ItemValues| -> BTreeMap<String, ItemTarget> {
+        if !v.targets.is_empty() {
+            return v.targets.clone();
+        }
+        indexed_targets(
+            v,
+            manifest_items.get(run).copied().flatten(),
+            by_index.get(&(run.to_string(), v.evaluator.clone())),
+        )
+    };
+    let names: std::collections::BTreeSet<&String> = items_a.keys().chain(items_b.keys()).collect();
+    let mut out = BTreeMap::new();
+    for name in names {
+        let paired = match (items_a.get(name), items_b.get(name)) {
+            (Some(a), Some(b)) => match (a.by_key(), b.by_key()) {
+                (Ok(ka), Ok(kb)) => {
+                    let (ta, tb) = (targets(run_a, a), targets(run_b, b));
+                    let mut pairs: Vec<ItemPair> = ka
+                        .iter()
+                        .filter_map(|(k, va)| {
+                            let vb = *kb.get(k)?;
+                            Some(ItemPair {
+                                key: k.to_string(),
+                                a: *va,
+                                b: vb,
+                                delta: vb - va,
+                                target: tb.get(*k).or_else(|| ta.get(*k)).cloned(),
+                            })
+                        })
+                        .collect();
+                    pairs.sort_by(|x, y| {
+                        x.delta.total_cmp(&y.delta).then_with(|| x.key.cmp(&y.key))
+                    });
+                    let shared = pairs.len();
+                    Ok(EvaluatorItems {
+                        pairs,
+                        only_a: ka.len() - shared,
+                        only_b: kb.len() - shared,
+                    })
+                }
+                (Err(why), _) => Err(format!("run A: {why}")),
+                (_, Err(why)) => Err(format!("run B: {why}")),
+            },
+            (None, _) => Err("run A did not score it".to_string()),
+            (_, None) => Err("run B did not score it".to_string()),
+        };
+        out.insert(name.clone(), paired);
+    }
+    Ok(out)
 }
 
 /// The gate settings of `eval compare`.
@@ -2308,6 +3521,8 @@ pub struct CompareOpts {
     /// Price both runs' replays at the process price table (`--price-table`) rather than at
     /// what each replay recorded.
     pub reprice: bool,
+    /// `--same-dataset`: fail when the runs were scored on different test cases.
+    pub same_dataset: bool,
 }
 
 /// [`compare_command`] that also writes a JUnit XML report to `junit` (see [`crate::junit`]),
@@ -2321,8 +3536,111 @@ pub async fn compare_command_junit(
     junit: Option<&Path>,
     report_json: Option<&Path>,
 ) -> anyhow::Result<bool> {
+    let reports = crate::report::Outputs {
+        json: report_json,
+        markdown: None,
+        stdout: false,
+    };
+    compare_command_reports(run_a, run_b, data_dir, opts, junit, reports).await
+}
+
+/// [`compare_command_junit`] with every report asked for: the v1 JSON document and its Markdown
+/// rendering (`--report-markdown`), written whether the gate passes, fails or the comparison
+/// errors.
+pub async fn compare_command_reports(
+    run_a: &str,
+    run_b: &str,
+    data_dir: &Path,
+    opts: CompareOpts,
+    junit: Option<&Path>,
+    reports: crate::report::Outputs<'_>,
+) -> anyhow::Result<bool> {
     let started = std::time::Instant::now();
-    let result = compare_report(run_a, run_b, data_dir, opts).await;
+    let result = match resolve_run_a(run_a, run_b, data_dir).await {
+        Ok(Some(a)) => compare_report(&a, run_b, data_dir, opts, !reports.stdout).await,
+        Ok(None) => {
+            // The first run of an eval (a new eval, an empty cache): nothing to compare it with,
+            // which is not a failure, so a CI job that compares every build can add one. It is
+            // said, though, in every report asked for: a baseline that went missing (an evicted
+            // cache) must not look like a comparison that passed.
+            let why = format!(
+                "no earlier run of this eval in {} to compare run {run_b} with",
+                data_dir.display()
+            );
+            eprintln!("evald: {why}; nothing to compare yet");
+            let skipped: anyhow::Result<()> = Ok(());
+            crate::junit::write_after(
+                junit,
+                &skipped,
+                |_| {
+                    crate::junit::skipped_suite(
+                        &format!("evald eval compare {run_a} vs {run_b}"),
+                        "evald.eval.compare",
+                        &why,
+                    )
+                },
+                &format!("evald eval compare {run_a} vs {run_b}"),
+                "evald.eval.compare",
+                started.elapsed().as_secs_f64(),
+            )?;
+            crate::report::write_reports(
+                reports,
+                &skipped,
+                |_| crate::report::skipped(run_b, &why),
+                "eval_compare",
+            )?;
+            return Ok(true);
+        }
+        Err(e) => Err(e),
+    };
+    write_compare(result, run_a, run_b, opts, junit, reports, started)
+}
+
+/// `eval compare --by <facet> A B` ([`compare_facet`]), with the same table, gates and reports
+/// as a comparison of two runs. `--non-inferior` and `--same-dataset` need two runs of the same
+/// items, so the CLI refuses them here.
+pub async fn compare_facet_reports(
+    facet: &crate::facet::Facet,
+    a: &str,
+    b: &str,
+    data_dir: &Path,
+    opts: CompareOpts,
+    junit: Option<&Path>,
+    reports: crate::report::Outputs<'_>,
+) -> anyhow::Result<bool> {
+    let started = std::time::Instant::now();
+    let result = async {
+        anyhow::ensure!(
+            opts.non_inferior_margin.is_none() && !opts.same_dataset,
+            "--by compares traffic, not two runs of the same items: --non-inferior and \
+             --same-dataset do not apply"
+        );
+        let store = Store::open(
+            data_dir,
+            StoreConfig {
+                compact_interval: None,
+                ..StoreConfig::default()
+            },
+        )
+        .map_err(|e| anyhow::anyhow!("opening store at {}: {e}", data_dir.display()))?;
+        let report = compare_facet(&store, facet, a, b, opts.alpha).await?;
+        Ok(gate(report, opts, !reports.stdout))
+    }
+    .await;
+    write_compare(result, a, b, opts, junit, reports, started)
+}
+
+/// Write the JUnit and JSON/Markdown reports `eval compare` was asked for, whether `result`
+/// passed, failed or is an error, and return the gate's verdict.
+fn write_compare(
+    result: anyhow::Result<(CompareReport, bool)>,
+    run_a: &str,
+    run_b: &str,
+    opts: CompareOpts,
+    junit: Option<&Path>,
+    reports: crate::report::Outputs<'_>,
+    started: std::time::Instant,
+) -> anyhow::Result<bool> {
     crate::junit::write_after(
         junit,
         &result,
@@ -2333,14 +3651,15 @@ pub async fn compare_command_junit(
                 opts.significance,
                 opts.alpha,
                 opts.fail_on_regression,
+                opts.same_dataset,
             )
         },
         &format!("evald eval compare {run_a} vs {run_b}"),
         "evald.eval.compare",
         started.elapsed().as_secs_f64(),
     )?;
-    crate::report::write_after(
-        report_json,
+    crate::report::write_reports(
+        reports,
         &result,
         |(report, passed)| crate::report::compare(report, &opts, *passed),
         "eval_compare",
@@ -2348,20 +3667,20 @@ pub async fn compare_command_junit(
     result.map(|(_, passed)| passed)
 }
 
-/// The body of `eval compare`: the report and whether the gate passes.
+/// The body of `eval compare`: the report and whether the gate passes. With `table` false
+/// (`--json`) the table is not printed, and why the gate fails goes to stderr.
 async fn compare_report(
     run_a: &str,
     run_b: &str,
     data_dir: &Path,
     opts: CompareOpts,
+    table: bool,
 ) -> anyhow::Result<(CompareReport, bool)> {
     let CompareOpts {
-        fail_on_regression,
-        tolerance,
-        significance,
         alpha,
         non_inferior_margin,
         reprice,
+        ..
     } = opts;
     let store_config = StoreConfig {
         compact_interval: None,
@@ -2383,22 +3702,60 @@ async fn compare_report(
         report.margin = Some(margin);
         report.non_inferiority = non_inferiority_rows(&store, run_a, run_b, margin, alpha)?;
     }
-    print_compare(&report, tolerance, significance, alpha);
+    Ok(gate(report, opts, table))
+}
 
-    let regressed = if significance {
-        report.has_gating_significant_regression(tolerance)
+/// Which of `opts`' gates `report` fails: a regression, inferiority, a changed dataset.
+fn gate_failures(report: &CompareReport, opts: &CompareOpts) -> (bool, bool, bool) {
+    let regressed = if opts.significance {
+        report.has_gating_significant_regression(opts.tolerance)
     } else {
-        report.has_regression(tolerance)
+        report.has_regression(opts.tolerance)
     };
-    let regression_fails = fail_on_regression && regressed;
+    (
+        opts.fail_on_regression && regressed,
+        report.margin.is_some() && !report.non_inferior(),
+        opts.same_dataset && report.dataset_change.is_some(),
+    )
+}
+
+/// Whether `report` passes `opts`' gates, as `eval compare` exits on them, printing nothing:
+/// the console's verdict (`GET /v1/eval/compare`).
+pub fn passes(report: &CompareReport, opts: &CompareOpts) -> bool {
+    let (regression, inferiority, dataset) = gate_failures(report, opts);
+    !(regression || inferiority || dataset)
+}
+
+/// Print `report` (unless `table` is false) and apply `opts`' gates: whether it passes.
+fn gate(report: CompareReport, opts: CompareOpts, table: bool) -> (CompareReport, bool) {
+    let CompareOpts {
+        tolerance,
+        significance,
+        alpha,
+        ..
+    } = opts;
+    if table {
+        print_compare(&report, tolerance, significance, alpha);
+    }
+    let say = |line: &str| {
+        if table {
+            println!("{line}");
+        } else {
+            eprintln!("{line}");
+        }
+    };
+    let (regression_fails, inferiority_fails, dataset_fails) = gate_failures(&report, &opts);
     if regression_fails {
-        println!("--fail-on-regression set — exiting non-zero.");
+        say("--fail-on-regression set — exiting non-zero.");
     }
-    let inferiority_fails = report.margin.is_some() && !report.non_inferior();
     if inferiority_fails {
-        println!("--non-inferior set — exiting non-zero.");
+        say("--non-inferior set — exiting non-zero.");
     }
-    Ok((report, !(regression_fails || inferiority_fails)))
+    if dataset_fails {
+        say("--same-dataset set — exiting non-zero.");
+    }
+    let passed = !(regression_fails || inferiority_fails || dataset_fails);
+    (report, passed)
 }
 
 /// The two runs' replays side by side: where they ran, what they cost, how long they took.
@@ -2525,8 +3882,16 @@ fn print_compare(report: &CompareReport, tolerance: f64, significance: bool, alp
     let any_stats = report.rows.iter().any(|r| r.signif.is_some());
 
     println!("\nevald eval compare");
-    println!("run A: {}", report.run_a);
-    println!("run B: {}", report.run_b);
+    match &report.facet {
+        Some(facet) => {
+            println!("A: {facet} = {} (its production scores)", report.run_a);
+            println!("B: {facet} = {}", report.run_b);
+        }
+        None => {
+            println!("run A: {}", report.run_a);
+            println!("run B: {}", report.run_b);
+        }
+    }
     if any_stats {
         println!(
             "{:<14} {:>9} {:>9} {:>9}  {:<6} {:>8} {:>19} {:>7}",
@@ -2634,6 +3999,29 @@ fn print_compare(report: &CompareReport, tolerance: f64, significance: bool, alp
         }
     }
 
+    if let Some(d) = &report.dataset_change {
+        let short = |h: &str| {
+            h.get(..19)
+                .map(|p| format!("{p}…"))
+                .unwrap_or_else(|| h.into())
+        };
+        let side = |path: &Option<String>, cases: &str, items: Option<u64>| {
+            format!(
+                "{} ({} item(s), cases {})",
+                path.as_deref().unwrap_or("-"),
+                items.map_or("?".to_string(), |n| n.to_string()),
+                short(cases)
+            )
+        };
+        println!(
+            "\nwarning: the runs were scored on different test cases, so their deltas mix a change \
+             in the system with a change in the data:"
+        );
+        println!("  a: {}", side(&d.dataset_a, &d.cases_a, d.items_a));
+        println!("  b: {}", side(&d.dataset_b, &d.cases_b, d.items_b));
+        println!("  `evald dataset diff` lists the items that differ.");
+    }
+
     print_replays(report);
     print_non_inferiority(report, alpha);
 
@@ -2699,8 +4087,31 @@ fn now_unix_nano() -> u64 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_config_s_budget_is_checked_as_it_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("eval.yaml");
+        // A NaN cap would let every call through; a negative one is no cap at all.
+        for bad in [".nan", "-1"] {
+            std::fs::write(
+                &cfg,
+                format!("dataset: ./d.jsonl\nbudget:\n  max_cost_usd: {bad}\n"),
+            )
+            .unwrap();
+            let err = load_config(&cfg).unwrap_err().to_string();
+            assert!(err.contains("max_cost_usd"), "{bad}: {err}");
+        }
+        std::fs::write(&cfg, "dataset: ./d.jsonl\nbudget:\n  max_cost_usd: 2\n").unwrap();
+        assert_eq!(
+            load_config(&cfg).unwrap().budget.unwrap().max_cost_usd,
+            Some(2.0)
+        );
+    }
+
     fn item(output: &str, expected: Option<&str>) -> DatasetItem {
         DatasetItem {
+            session_id: None,
+            trajectory: None,
             id: None,
             input: None,
             output: output.to_string(),
@@ -2714,6 +4125,8 @@ mod tests {
 
     fn meta_item(metadata: serde_json::Value) -> DatasetItem {
         DatasetItem {
+            session_id: None,
+            trajectory: None,
             metadata: Some(metadata),
             ..item("out", None)
         }
@@ -3043,6 +4456,7 @@ mod tests {
             judges: vec![],
             thresholds: BTreeMap::from([("exact_match".to_string(), 0.9)]),
             slice_by: None,
+            budget: None,
         };
         // 3/4 exact-match -> mean 0.75 < 0.9 -> fails the gate.
         let dataset = vec![
@@ -3085,6 +4499,7 @@ mod tests {
             judges: vec![],
             thresholds: BTreeMap::new(),
             slice_by: None,
+            budget: None,
         };
         let mut a = item("a", Some("a"));
         a.span_id = Some("span-1".into());
@@ -3110,6 +4525,7 @@ mod tests {
             judges: vec![],
             thresholds: BTreeMap::new(),
             slice_by: None,
+            budget: None,
         };
         let (report, _) = run_eval(&config, &[item("not json", None)], "r", 1).unwrap();
         assert!(report.passed()); // 0.0 mean but no threshold configured
@@ -3134,6 +4550,7 @@ mod tests {
             judges: vec![],
             thresholds: BTreeMap::new(),
             slice_by: None,
+            budget: None,
         };
         let err = run_eval(&config, &[item("ab", None)], "r", 1).unwrap_err();
         assert!(err.to_string().contains("duplicate evaluator"), "{err}");
@@ -3150,6 +4567,7 @@ mod tests {
             judges: vec![],
             thresholds: BTreeMap::from([("exact_match".to_string(), 0.9)]),
             slice_by: None,
+            budget: None,
         };
         let (report, scores) =
             run_eval(&config, &[item("x", None), item("y", None)], "r", 1).unwrap();
@@ -3287,6 +4705,7 @@ mod tests {
             alpha: 0.05,
             non_inferior_margin: None,
             reprice: false,
+            same_dataset: false,
         };
         let junit = dir.path().join("cmp.xml");
         let passed =
@@ -3330,6 +4749,38 @@ mod tests {
         .unwrap()
     }
 
+    /// An empty `span_id` names no span, as everywhere else an item is read. With no
+    /// trajectory evaluator configured, such a trace item is still read from its trace and
+    /// takes the trace's final answer, instead of being scored as an empty answer.
+    #[tokio::test]
+    async fn an_empty_span_id_still_reads_the_trace_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = test_store(dir.path());
+            let mut answer = crate::store::test_span("t1", "01", 10);
+            answer.oi_kind = Some("LLM".into());
+            answer.output_value = Some("Done.".into());
+            store.ingest_batch(vec![answer], &[]).await.unwrap();
+        }
+        let config = EvalConfig {
+            name: None,
+            dataset: "d.jsonl".into(),
+            evaluators: vec![EvaluatorSpec::NonEmpty],
+            endpoints: vec![],
+            judges: vec![],
+            thresholds: BTreeMap::new(),
+            slice_by: None,
+            budget: None,
+        };
+        let mut dataset: Vec<DatasetItem> =
+            vec![
+                serde_json::from_value(serde_json::json!({"trace_id": "t1", "span_id": ""}))
+                    .unwrap(),
+            ];
+        attach_trajectories(&config, &Ctx::cli(dir.path()), &mut dataset).unwrap();
+        assert_eq!(dataset[0].output, "Done.");
+    }
+
     fn persist_run(
         store: &Store,
         evaluators: Vec<EvaluatorSpec>,
@@ -3344,6 +4795,7 @@ mod tests {
             judges: vec![],
             thresholds: BTreeMap::new(),
             slice_by: None,
+            budget: None,
         };
         let (_report, scores) = run_eval(&config, dataset, run_id, 1).unwrap();
         store.put_scores(&scores).unwrap();
@@ -3522,6 +4974,8 @@ mod tests {
         let items: Vec<DatasetItem> = outcomes
             .iter()
             .map(|(id, pass)| DatasetItem {
+                session_id: None,
+                trajectory: None,
                 id: id.clone(),
                 ..item(if *pass { "a" } else { "x" }, Some("a"))
             })
@@ -3625,6 +5079,8 @@ mod tests {
                     let ms = i >= 60;
                     let fail = ms && i - 60 < fails;
                     DatasetItem {
+                        session_id: None,
+                        trajectory: None,
                         id: Some(format!("q{i}")),
                         metadata: Some(
                             serde_json::json!({"language": if ms { "ms" } else { "en" }}),
@@ -3716,6 +5172,7 @@ mod tests {
             alpha: 0.05,
             non_inferior_margin: margin,
             reprice: false,
+            same_dataset: false,
         };
         let junit = dir.path().join("ni.xml");
         // Inconclusive at 0.05: not a pass.
@@ -3770,6 +5227,7 @@ mod tests {
             alpha: 0.05,
             non_inferior_margin: Some(0.05),
             reprice: false,
+            same_dataset: false,
         };
         let out = dir.path().join("cmp.json");
         let passed = compare_command_junit("mA", "mB", &data_dir, opts, None, Some(&out))
@@ -3826,6 +5284,473 @@ mod tests {
         assert!(!validator.is_valid(&broken));
     }
 
+    /// `--report-markdown` renders the very document `--report-json` writes: the verdict, the
+    /// deltas and gates of a comparison, the thresholds and slices of a run, and the error of a
+    /// command that could not run, each under the marker a CI step finds its comment by.
+    #[tokio::test]
+    async fn markdown_reports_say_what_the_json_reports_say() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("store");
+        {
+            let store = test_store(&data_dir);
+            persist_migration(&store, 6);
+            put_manifest(&store, "mA", vec![judge_entry("sha256:aaa", "Q4_K_M")]);
+            put_manifest(&store, "mB", vec![judge_entry("sha256:bbb", "Q4_K_M")]);
+        }
+        let opts = CompareOpts {
+            fail_on_regression: true,
+            tolerance: 0.0,
+            significance: true,
+            alpha: 0.05,
+            non_inferior_margin: Some(0.05),
+            reprice: false,
+            same_dataset: false,
+        };
+        let (json, md) = (dir.path().join("cmp.json"), dir.path().join("cmp.md"));
+        let reports = crate::report::Outputs {
+            json: Some(&json),
+            markdown: Some(&md),
+            stdout: false,
+        };
+        let passed = compare_command_reports("mA", "mB", &data_dir, opts, None, reports)
+            .await
+            .unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&json).unwrap()).unwrap();
+        let text = std::fs::read_to_string(&md).unwrap();
+        assert_eq!(
+            text,
+            crate::report::markdown(&doc),
+            "rendered from the same document"
+        );
+        assert!(text.starts_with(crate::report::MARKER), "{text}");
+        let verdict = if passed {
+            "✅ passed"
+        } else {
+            "❌ the gate failed"
+        };
+        assert!(
+            text.contains(&format!("### evald eval compare: {verdict}")),
+            "{text}"
+        );
+        assert!(text.contains("run A `mA` → run B `mB`"), "{text}");
+        assert!(text.contains("| 95% CI |"), "{text}");
+        let delta = doc["evaluators"][0]["delta"].as_f64().unwrap();
+        assert!(text.contains(&format!("{delta:+.3}")), "{text}");
+        assert!(text.contains("**Non-inferiority** (margin 0.05)"), "{text}");
+        assert!(text.contains("| inconclusive |"), "{text}");
+        assert!(
+            text.contains("**Judges changed between the runs**"),
+            "{text}"
+        );
+        assert!(text.contains("Gates: fail on regression (tolerance 0), significant regressions only (α = 0.05), non-inferiority"), "{text}");
+
+        // A comparison that could not run says so, with the error.
+        let md = dir.path().join("missing.md");
+        let reports = crate::report::Outputs {
+            json: None,
+            markdown: Some(&md),
+            stdout: false,
+        };
+        compare_command_reports("mA", "ghost", &data_dir, opts, None, reports)
+            .await
+            .unwrap_err();
+        let text = std::fs::read_to_string(&md).unwrap();
+        assert!(
+            text.contains("### evald eval compare: could not run"),
+            "{text}"
+        );
+        assert!(text.contains("ghost"), "{text}");
+
+        // An eval run: its thresholds and its slices.
+        let cfg = dir.path().join("eval.yaml");
+        std::fs::write(
+            dir.path().join("d.jsonl"),
+            "{\"id\":\"q1\",\"output\":\"a\",\"expected_output\":\"a\",\"metadata\":{\"language\":\"en\"}}\n\
+             {\"id\":\"q2\",\"output\":\"x\",\"expected_output\":\"a\",\"metadata\":{\"language\":\"ms\"}}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &cfg,
+            "name: refunds\ndataset: ./d.jsonl\nevaluators:\n  - type: exact_match\nthresholds:\n  exact_match: 0.9\n",
+        )
+        .unwrap();
+        let md = dir.path().join("run.md");
+        let reports = crate::report::Outputs {
+            json: None,
+            markdown: Some(&md),
+            stdout: false,
+        };
+        let passed = run_command_reports(&cfg, &dir.path().join("s2"), None, reports, false)
+            .await
+            .unwrap();
+        assert!(!passed);
+        let text = std::fs::read_to_string(&md).unwrap();
+        assert!(
+            text.contains("### evald eval run: ❌ the gate failed"),
+            "{text}"
+        );
+        assert!(text.contains("`refunds` · run `"), "{text}");
+        assert!(
+            text.contains("| `exact_match` | 0.500 | 50.0 % | 2 | ≥ 0.900 | ❌ below |"),
+            "{text}"
+        );
+        assert!(text.contains("<summary>By slice</summary>"), "{text}");
+        assert!(
+            text.contains("| language=en | `exact_match` | 1 | 1.000 |"),
+            "{text}"
+        );
+    }
+
+    /// Two runs of one eval write the run list's rows and pair their items for the console:
+    /// worst change first, each linked to the span, trace or session it is, and none to an item
+    /// known only by its own id.
+    #[tokio::test]
+    async fn runs_are_listed_and_their_items_paired() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("store");
+        let dataset = dir.path().join("d.jsonl");
+        let write = |span_output: &str| {
+            std::fs::write(
+                &dataset,
+                format!(
+                    "{{\"span_id\":\"00000000000000a1\",\"output\":\"{span_output}\",\"expected_output\":\"yes\"}}\n\
+                     {{\"trace_id\":\"{}\",\"output\":\"no\",\"expected_output\":\"no\"}}\n\
+                     {{\"session_id\":\"sess-1\",\"output\":\"x\",\"expected_output\":\"x\"}}\n\
+                     {{\"id\":\"q4\",\"output\":\"a\",\"expected_output\":\"a\"}}\n\
+                     {{\"id\":\"q5\",\"span_id\":\"00000000000000b2\",\"output\":\"y\",\"expected_output\":\"y\"}}\n",
+                    "b".repeat(32)
+                ),
+            )
+            .unwrap();
+        };
+        let config = dir.path().join("e.yaml");
+        std::fs::write(
+            &config,
+            "name: support\ndataset: ./d.jsonl\nevaluators:\n  - type: exact_match\n",
+        )
+        .unwrap();
+        let run = |n: usize| {
+            let json = dir.path().join(format!("run{n}.json"));
+            let (config, data_dir) = (config.clone(), data_dir.clone());
+            async move {
+                let reports = crate::report::Outputs {
+                    json: Some(&json),
+                    markdown: None,
+                    stdout: false,
+                };
+                run_command_reports(&config, &data_dir, None, reports, false)
+                    .await
+                    .unwrap();
+                let doc: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(&json).unwrap()).unwrap();
+                doc["run_id"].as_str().unwrap().to_string()
+            }
+        };
+        write("yes");
+        let first = run(1).await;
+        write("nope");
+        let second = run(2).await;
+
+        let store = test_store(&data_dir);
+        let runs = list_runs(&store, 10).await.unwrap();
+        let ids: Vec<&str> = runs.iter().map(|r| r.run_id.as_str()).collect();
+        assert_eq!(ids, [second.as_str(), first.as_str()], "newest first");
+        assert_eq!(runs[0].name.as_deref(), Some("support"));
+        assert_eq!(runs[0].items, Some(5));
+        assert_eq!(runs[0].means["exact_match"], 0.8);
+        assert_eq!(runs[1].means["exact_match"], 1.0);
+        assert_ne!(runs[0].dataset_hash, runs[1].dataset_hash);
+        assert_eq!(list_runs(&store, 1).await.unwrap().len(), 1);
+
+        let items = item_pairs(&store, &first, &second).await.unwrap();
+        let em = items["exact_match"].as_ref().unwrap();
+        assert_eq!((em.only_a, em.only_b), (0, 0));
+        let row = |p: &ItemPair| {
+            (
+                p.key.clone(),
+                p.delta,
+                p.target.as_ref().map(|t| format!("{} {}", t.kind, t.id)),
+            )
+        };
+        let rows: Vec<_> = em.pairs.iter().map(row).collect();
+        assert_eq!(
+            rows,
+            [
+                (
+                    "00000000000000a1".into(),
+                    -1.0,
+                    Some("span 00000000000000a1".into())
+                ),
+                (
+                    "b".repeat(32),
+                    0.0,
+                    Some(format!("trace {}", "b".repeat(32)))
+                ),
+                ("q4".into(), 0.0, None),
+                // Keyed by its own id, and still the span it is.
+                ("q5".into(), 0.0, Some("span 00000000000000b2".into())),
+                ("sess-1".into(), 0.0, Some("session sess-1".into())),
+            ]
+        );
+
+        // The verdict, printed nowhere: a drop fails `--fail-on-regression`, and not without it.
+        let report = compare_runs(&store, &first, &second, 0.05).unwrap();
+        let opts = |fail_on_regression| CompareOpts {
+            fail_on_regression,
+            tolerance: 0.0,
+            significance: false,
+            alpha: 0.05,
+            non_inferior_margin: None,
+            reprice: false,
+            same_dataset: false,
+        };
+        assert!(!passes(&report, &opts(true)));
+        assert!(passes(&report, &opts(false)));
+        assert!(is_scored(&store, &first).unwrap());
+        assert!(!is_scored(&store, "ghost").unwrap());
+        assert!(unscored_reason(&store, "ghost").contains("unknown run id"));
+    }
+
+    /// Runs recorded before items' targets were: each per-item score names its item by the
+    /// dataset index its id ends in, when the run scored every item. An item known by its own
+    /// `id` gets no target from another item's session of that name, and a run that skipped an
+    /// item gives none, since its indexes no longer line up with its items.
+    #[tokio::test]
+    async fn runs_recorded_without_targets_find_them_by_their_per_item_scores_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path());
+        // The dataset: a span; `q9`, an `id` with a session `sess-1`; `sess-1`, an `id` alone.
+        let (span, session) = (
+            ScoreTarget::Span("00000000000000c1".into()),
+            ScoreTarget::Session("sess-1".into()),
+        );
+        let mut scores = Vec::new();
+        let mut old_run = |run: &str, items: &[(&str, f64)], per_item: &[(usize, &ScoreTarget)]| {
+            let values = ItemValues {
+                evaluator: "exact_match".into(),
+                items: items.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+                unkeyed: 0,
+                ..Default::default()
+            };
+            assert!(!serde_json::to_string(&values).unwrap().contains("targets"));
+            scores.push(values.score(run, 1));
+            let manifest = serde_json::json!({"manifest_version": 1, "run_id": run, "items": 3});
+            let score = |id: String, target: ScoreTarget, name: &str| Score {
+                reviewer: None,
+                id,
+                target,
+                name: name.into(),
+                num_value: Some(1.0),
+                str_value: None,
+                data_type: DataType::Numeric,
+                source: ScoreSource::Eval,
+                comment: None,
+                config_id: Some(run.into()),
+                agg_stats: None,
+                ts_unix_nano: 1,
+            };
+            scores.push(Score {
+                str_value: Some(manifest.to_string()),
+                num_value: None,
+                data_type: DataType::Text,
+                config_id: None,
+                ..score(
+                    format!("{run}:manifest"),
+                    ScoreTarget::Run(run.into()),
+                    MANIFEST_NAME,
+                )
+            });
+            for (idx, target) in per_item {
+                scores.push(score(
+                    format!("{run}:exact_match:{idx}"),
+                    (*target).clone(),
+                    "exact_match",
+                ));
+            }
+        };
+        let every = [(0, &span), (1, &session)];
+        old_run(
+            "old_a",
+            &[("00000000000000c1", 1.0), ("q9", 1.0), ("sess-1", 1.0)],
+            &every,
+        );
+        old_run(
+            "old_b",
+            &[("00000000000000c1", 0.0), ("q9", 1.0), ("sess-1", 0.0)],
+            &every,
+        );
+        // The span item skipped: `q9` is now first of the run's items but still index 1.
+        old_run("old_c", &[("q9", 1.0), ("sess-1", 1.0)], &[(1, &session)]);
+        store.put_scores(&scores).unwrap();
+
+        let found = |items: &BTreeMap<String, Result<EvaluatorItems, String>>| {
+            items["exact_match"]
+                .as_ref()
+                .unwrap()
+                .pairs
+                .iter()
+                .map(|p| {
+                    let t = p.target.as_ref().map(|t| format!("{}:{}", t.kind, t.id));
+                    (p.key.clone(), t)
+                })
+                .collect::<Vec<_>>()
+        };
+        let pairs = found(&item_pairs(&store, "old_a", "old_b").await.unwrap());
+        assert_eq!(
+            pairs,
+            [
+                (
+                    "00000000000000c1".into(),
+                    Some("span:00000000000000c1".into())
+                ),
+                ("sess-1".into(), None),
+                ("q9".into(), Some("session:sess-1".into())),
+            ]
+        );
+        let pairs = found(&item_pairs(&store, "old_c", "old_c").await.unwrap());
+        assert_eq!(pairs, [("q9".into(), None), ("sess-1".into(), None)]);
+    }
+
+    /// `eval compare previous <run>` compares against the newest earlier run of the same eval in
+    /// the data directory, and says plainly when there is none.
+    #[tokio::test]
+    async fn previous_is_the_last_run_of_the_same_eval() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("store");
+        std::fs::write(
+            dir.path().join("d.jsonl"),
+            "{\"id\":\"q1\",\"output\":\"a\",\"expected_output\":\"a\"}\n",
+        )
+        .unwrap();
+        let config = |name: &str| {
+            let path = dir.path().join(format!("{name}.yaml"));
+            std::fs::write(
+                &path,
+                format!("name: {name}\ndataset: ./d.jsonl\nevaluators:\n  - type: exact_match\n"),
+            )
+            .unwrap();
+            path
+        };
+        let (refunds, search) = (config("refunds"), config("search"));
+        let run = |cfg: std::path::PathBuf, n: usize| {
+            let json = dir.path().join(format!("run{n}.json"));
+            let data_dir = data_dir.clone();
+            async move {
+                let reports = crate::report::Outputs {
+                    json: Some(&json),
+                    markdown: None,
+                    stdout: false,
+                };
+                run_command_reports(&cfg, &data_dir, None, reports, false)
+                    .await
+                    .unwrap();
+                let doc: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(&json).unwrap()).unwrap();
+                doc["run_id"].as_str().unwrap().to_string()
+            }
+        };
+        let first = run(refunds.clone(), 1).await;
+        let other = run(search, 2).await;
+        let second = run(refunds, 3).await;
+        {
+            let store = test_store(&data_dir);
+            assert_eq!(
+                previous_run(&store, &second).await.unwrap(),
+                Some(first.clone())
+            );
+            assert_eq!(
+                previous_run(&store, &first).await.unwrap(),
+                None,
+                "the first one"
+            );
+            assert_eq!(
+                previous_run(&store, &other).await.unwrap(),
+                None,
+                "another eval's"
+            );
+            let err = previous_run(&store, "ghost").await.unwrap_err().to_string();
+            assert!(err.contains("has no manifest"), "{err}");
+        }
+        // The first run of an eval has nothing to compare with: not a failure, but every report
+        // asked for says so, and says that no comparison gate was applied.
+        let md = dir.path().join("first.md");
+        let js = dir.path().join("first.json");
+        let xml = dir.path().join("first.xml");
+        let reports = crate::report::Outputs {
+            json: Some(&js),
+            markdown: Some(&md),
+            stdout: false,
+        };
+        let opts0 = CompareOpts {
+            fail_on_regression: true,
+            tolerance: 0.0,
+            significance: false,
+            alpha: 0.05,
+            non_inferior_margin: None,
+            reprice: false,
+            same_dataset: false,
+        };
+        assert!(compare_command_reports(
+            PREVIOUS_RUN,
+            &first,
+            &data_dir,
+            opts0,
+            Some(&xml),
+            reports
+        )
+        .await
+        .unwrap());
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&js).unwrap()).unwrap();
+        assert_eq!(doc["kind"], "eval_compare");
+        assert_eq!(doc["passed"], true);
+        assert_eq!(doc["run_b"], first.as_str());
+        assert!(
+            doc["skipped"].as_str().unwrap().contains("no earlier run"),
+            "{doc}"
+        );
+        let schema: serde_json::Value = serde_json::from_str(crate::report::SCHEMA).unwrap();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        let errors: Vec<String> = validator.iter_errors(&doc).map(|e| e.to_string()).collect();
+        assert!(errors.is_empty(), "{errors:#?}");
+        let text = std::fs::read_to_string(&md).unwrap();
+        assert!(
+            text.contains("⚠️ skipped, nothing to compare with"),
+            "{text}"
+        );
+        let junit = std::fs::read_to_string(&xml).unwrap();
+        assert!(
+            junit.contains("skipped=\"1\"") && junit.contains("<skipped message="),
+            "{junit}"
+        );
+        let md = dir.path().join("cmp.md");
+        let reports = crate::report::Outputs {
+            json: None,
+            markdown: Some(&md),
+            stdout: false,
+        };
+        let opts = CompareOpts {
+            fail_on_regression: true,
+            tolerance: 0.0,
+            significance: false,
+            alpha: 0.05,
+            non_inferior_margin: None,
+            reprice: false,
+            same_dataset: false,
+        };
+        assert!(
+            compare_command_reports(PREVIOUS_RUN, &second, &data_dir, opts, None, reports)
+                .await
+                .unwrap()
+        );
+        let text = std::fs::read_to_string(&md).unwrap();
+        assert!(
+            text.contains(&format!("run A `{first}` → run B `{second}`")),
+            "{text}"
+        );
+    }
+
     #[test]
     fn multilingual_evaluators_from_yaml() {
         let specs: Vec<EvaluatorSpec> = serde_yaml::from_str(
@@ -3835,6 +5760,8 @@ mod tests {
         .unwrap();
         let ev: Vec<Box<dyn Evaluator>> = specs.iter().map(|s| s.compile().unwrap()).collect();
         let it = |out: &str, expected: Option<&str>, lang: Option<&str>| DatasetItem {
+            session_id: None,
+            trajectory: None,
             metadata: lang.map(|l| serde_json::json!({"language": l})),
             ..item(out, expected)
         };
@@ -3916,6 +5843,8 @@ mod tests {
         let dataset: Vec<DatasetItem> = [("q1", "en", "a"), ("q2", "en", "x"), ("q3", "ms", "a")]
             .iter()
             .map(|(id, lang, out)| DatasetItem {
+                session_id: None,
+                trajectory: None,
                 id: Some(id.to_string()),
                 metadata: Some(serde_json::json!({"language": lang, "route": "faq"})),
                 ..item(out, Some("a"))
@@ -3929,6 +5858,7 @@ mod tests {
             judges: vec![],
             thresholds: BTreeMap::new(),
             slice_by: None,
+            budget: None,
         };
         let (_, scores) = run_eval(&config, &dataset, "r", 1).unwrap();
         let slices = RunSlices::from_items(&config.slice_keys(), &dataset);
@@ -3945,6 +5875,8 @@ mod tests {
     #[test]
     fn slice_labels_come_from_item_metadata() {
         let it = |id: &str, meta: serde_json::Value| DatasetItem {
+            session_id: None,
+            trajectory: None,
             id: Some(id.into()),
             metadata: Some(meta),
             ..item("o", None)
@@ -3959,6 +5891,8 @@ mod tests {
                 serde_json::json!({"language": "en", "task": {"nested": 1}}),
             ),
             DatasetItem {
+                session_id: None,
+                trajectory: None,
                 metadata: Some(serde_json::json!({"language": "ms"})),
                 ..item("unkeyed", None)
             },
@@ -3971,6 +5905,7 @@ mod tests {
             judges: vec![],
             thresholds: BTreeMap::new(),
             slice_by: None,
+            budget: None,
         }
         .slice_keys();
         assert_eq!(keys, ["language", "route", "task"]);
@@ -4002,10 +5937,25 @@ mod tests {
         })
     }
 
+    #[test]
+    fn a_dataset_change_needs_both_hashes_and_a_difference() {
+        let m = |cases: Option<&str>, items: u64| serde_json::json!({"dataset": "d.jsonl", "items": items, "cases_hash": cases});
+        assert_eq!(dataset_change(&m(Some("x"), 2), &m(Some("x"), 2)), None);
+        assert_eq!(
+            dataset_change(&m(None, 2), &m(Some("y"), 2)),
+            None,
+            "a run written before 0.6 has no hash to compare"
+        );
+        let d = dataset_change(&m(Some("x"), 2), &m(Some("y"), 3)).unwrap();
+        assert_eq!((d.items_a, d.items_b), (Some(2), Some(3)));
+        assert_eq!((d.cases_a.as_str(), d.cases_b.as_str()), ("x", "y"));
+    }
+
     fn put_manifest(store: &Store, run_id: &str, judges: Vec<serde_json::Value>) {
         let m = serde_json::json!({"manifest_version": 1, "run_id": run_id, "judges": judges});
         store
             .put_scores(&[Score {
+                reviewer: None,
                 id: format!("{run_id}:manifest"),
                 target: ScoreTarget::Run(run_id.to_string()),
                 name: MANIFEST_NAME.to_string(),
@@ -4180,6 +6130,7 @@ mod tests {
         let store = test_store(dir.path());
         // Run A is a "legacy" aggregate: a Run-targeted Score with a mean but no agg_stats.
         let legacy = Score {
+            reviewer: None,
             id: "legacy:agg:exact_match".to_string(),
             target: ScoreTarget::Run("legacy".to_string()),
             name: "exact_match".to_string(),
@@ -4253,6 +6204,7 @@ mod tests {
             let store = test_store(&data_dir);
             // A legacy aggregate (mean only, no stats) on the baseline side.
             let legacy = Score {
+                reviewer: None,
                 id: "legacy:agg:exact_match".to_string(),
                 target: ScoreTarget::Run("legacy".to_string()),
                 name: "exact_match".to_string(),

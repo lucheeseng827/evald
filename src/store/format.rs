@@ -6,8 +6,13 @@
 //!
 //! - **A release reads its own format and the one before it.** Format 1 is the layout
 //!   v0.2.x wrote (unmarked — "legacy"), plus this marker and the provenance metadata new
-//!   blocks carry. A legacy directory is therefore stamped in place on first open, with
-//!   nothing else rewritten; there is no data to migrate, only a file to add.
+//!   blocks carry. A legacy directory is therefore stamped in place on first open as format 1,
+//!   with nothing else rewritten; there is no data to migrate, only a file to add.
+//! - **Format 2 adds `metrics/`** (the LLM-serving metrics store, [`crate::mstore`]) and
+//!   changes nothing format 1 wrote. A format-1 directory still opens, with the metrics store
+//!   off; `evald migrate` ([`migrate`]) takes it to format 2 by adding the directory and
+//!   re-stamping the marker. That is never done on open, so the binary that wrote a format-1
+//!   directory can still read it until its operator chooses to migrate.
 //! - **A directory is never downgraded.** A marker newer than this build refuses to open,
 //!   with the sentence an operator needs: which format, which version wrote it, upgrade.
 //! - **Stamping is atomic** (temp → fsync → rename → directory fsync) and happens once.
@@ -23,7 +28,13 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 /// The format this build writes, and the newest it reads.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
+
+/// The format a directory written before the marker existed (v0.2.x) is in.
+pub const LEGACY_FORMAT: u32 = 1;
+
+/// The first format with the metrics store (`metrics/`).
+pub const METRICS_FORMAT: u32 = 2;
 
 /// The marker file's name, at the data-dir root.
 pub const FORMAT_FILE: &str = "FORMAT";
@@ -113,10 +124,12 @@ pub fn ensure(data_dir: &Path) -> io::Result<FormatMarker> {
             Ok(marker)
         }
         FormatState::Legacy => {
-            let marker = stamp(data_dir, Some("legacy"))?;
+            // Stamped as what it is, format 1: stamping it 2 on open would lock out the
+            // binary that wrote it. `evald migrate` takes it further, on purpose.
+            let marker = stamp_format(data_dir, LEGACY_FORMAT, Some("legacy"))?;
             tracing::info!(
                 path = %data_dir.join(FORMAT_FILE).display(),
-                "stamped a pre-marker data-dir as on-disk format {FORMAT_VERSION} (nothing else changed)"
+                "stamped a pre-marker data-dir as on-disk format {LEGACY_FORMAT} (nothing else changed)"
             );
             Ok(marker)
         }
@@ -124,11 +137,41 @@ pub fn ensure(data_dir: &Path) -> io::Result<FormatMarker> {
     }
 }
 
-/// Write the marker atomically. `stamped_from` records where the directory came from.
+/// Write the current format's marker atomically. `stamped_from` records where the directory
+/// came from.
 pub fn stamp(data_dir: &Path, stamped_from: Option<&str>) -> io::Result<FormatMarker> {
+    stamp_format(data_dir, FORMAT_VERSION, stamped_from)
+}
+
+/// Take a directory on an older readable format to [`FORMAT_VERSION`] — what `evald migrate`
+/// does. Format 1 to 2 adds `metrics/` and re-stamps the marker; nothing else is rewritten,
+/// and the directory is created before the marker says it exists. A directory already current
+/// is returned as it is.
+pub fn migrate(data_dir: &Path, marker: &FormatMarker) -> io::Result<FormatMarker> {
+    check_readable(marker, data_dir)?;
+    if marker.format >= FORMAT_VERSION {
+        return Ok(marker.clone());
+    }
+    if marker.format < METRICS_FORMAT {
+        fs::create_dir_all(data_dir.join(crate::mstore::METRICS_SUBDIR))?;
+        fsync_dir(data_dir)?;
+    }
+    stamp_format(
+        data_dir,
+        FORMAT_VERSION,
+        Some(&format!("format {}", marker.format)),
+    )
+}
+
+/// Write a marker for `format` atomically.
+pub fn stamp_format(
+    data_dir: &Path,
+    format: u32,
+    stamped_from: Option<&str>,
+) -> io::Result<FormatMarker> {
     fs::create_dir_all(data_dir)?;
     let marker = FormatMarker {
-        format: FORMAT_VERSION,
+        format,
         evald_version: env!("CARGO_PKG_VERSION").to_string(),
         created_unix_ms: now_unix_ms(),
         stamped_from: stamped_from.map(str::to_string),
@@ -185,11 +228,23 @@ pub fn preflight(data_dir: &Path) -> Vec<Check> {
             CheckLevel::Warn,
             "format",
             format!(
-                "written before the format marker (v0.2.x): stamped as format {FORMAT_VERSION} \
-                 on first start, or now with `evald migrate`; no data is rewritten"
+                "written before the format marker (v0.2.x): stamped as format {LEGACY_FORMAT} \
+                 on first start, or taken to format {FORMAT_VERSION} now with `evald migrate`; \
+                 no data is rewritten"
             ),
         ),
         Ok(FormatState::Marked(m)) => match check_readable(&m, data_dir) {
+            Ok(()) if m.format < FORMAT_VERSION => check(
+                CheckLevel::Warn,
+                "format",
+                format!(
+                    "on-disk format {}, written by evald {}: evald {this} reads it, with the \
+                     metrics store off until `evald migrate` takes it to format \
+                     {FORMAT_VERSION} (adds metrics/, rewrites nothing; evald before 0.6 cannot \
+                     read format {FORMAT_VERSION})",
+                    m.format, m.evald_version
+                ),
+            ),
             Ok(()) => check(
                 CheckLevel::Ok,
                 "format",
@@ -341,11 +396,17 @@ mod tests {
             "the check stamps nothing"
         );
 
-        // Marked and readable.
+        // Marked format 1: readable, with a note that migrating turns the metrics store on.
+        super::stamp_format(d, 1, None).unwrap();
+        let c = preflight(d);
+        assert_eq!(level(&c, "format"), Warn);
+        assert!(c[0].detail.contains("evald migrate"), "{c:#?}");
+
+        // Marked and current.
         super::stamp(d, None).unwrap();
         let c = preflight(d);
         assert_eq!(level(&c, "format"), Ok);
-        assert!(c[0].detail.contains("format 1"), "{c:#?}");
+        assert!(c[0].detail.contains("format 2"), "{c:#?}");
         assert!(c.iter().any(|x| x.name == "disk"));
 
         // Held by a running evald (here: a lock on the index, as redb takes).
@@ -416,7 +477,10 @@ mod tests {
         fs::write(dir.path().join("wal/00000000000000000001.wal"), b"").unwrap();
         assert_eq!(inspect(dir.path()).unwrap(), FormatState::Legacy);
         let marker = ensure(dir.path()).unwrap();
-        assert_eq!(marker.format, FORMAT_VERSION);
+        assert_eq!(
+            marker.format, LEGACY_FORMAT,
+            "stamped as what it is, never past it"
+        );
         assert_eq!(marker.stamped_from.as_deref(), Some("legacy"));
         // The legacy state left the WAL alone.
         assert!(dir.path().join("wal/00000000000000000001.wal").exists());
@@ -427,13 +491,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join(FORMAT_FILE),
-            r#"{"format": 2, "evald_version": "9.9.9", "created_unix_ms": 0}"#,
+            r#"{"format": 3, "evald_version": "9.9.9", "created_unix_ms": 0}"#,
         )
         .unwrap();
         let err = ensure(dir.path()).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         let msg = err.to_string();
-        assert!(msg.contains("format 2"), "{msg}");
+        assert!(msg.contains("format 3"), "{msg}");
         assert!(msg.contains("9.9.9"), "{msg}");
         assert!(msg.contains("Upgrade evald"), "{msg}");
         // Format 0 is not a format either.
@@ -443,6 +507,37 @@ mod tests {
         )
         .unwrap();
         assert!(ensure(dir.path()).is_err());
+    }
+
+    #[test]
+    fn migrate_takes_format_1_to_2_by_adding_the_metrics_directory_only() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("wal")).unwrap();
+        fs::write(dir.path().join("wal/00000000000000000001.wal"), b"x").unwrap();
+        let v1 = ensure(dir.path()).unwrap();
+        assert_eq!(v1.format, 1);
+        // Opening again does not migrate.
+        assert_eq!(ensure(dir.path()).unwrap().format, 1);
+        assert!(!dir.path().join("metrics").exists());
+
+        let v2 = migrate(dir.path(), &v1).unwrap();
+        assert_eq!(v2.format, FORMAT_VERSION);
+        assert_eq!(v2.stamped_from.as_deref(), Some("format 1"));
+        assert!(dir.path().join("metrics").is_dir());
+        assert_eq!(
+            fs::read(dir.path().join("wal/00000000000000000001.wal")).unwrap(),
+            b"x",
+            "nothing rewritten"
+        );
+        assert_eq!(
+            inspect(dir.path()).unwrap(),
+            FormatState::Marked(v2.clone())
+        );
+        // Already current: unchanged.
+        assert_eq!(migrate(dir.path(), &v2).unwrap(), v2);
+        // A newer format is refused, as on open.
+        let newer = FormatMarker { format: 9, ..v2 };
+        assert!(migrate(dir.path(), &newer).is_err());
     }
 
     #[test]

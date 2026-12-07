@@ -130,6 +130,8 @@ pub async fn replay_items<B: JudgeBackend>(
                     model,
                     system: "",
                     user: &prompt,
+                    schema: None,
+                    max_tokens: None,
                 },
             )
             .await
@@ -297,6 +299,8 @@ pub fn candidates(items: &[DatasetItem], calls: &[ReplayCall], run_id: &str) -> 
         .map(|(item, call)| {
             let (trace_id, span_id) = span_ids(run_id, &call.key);
             DatasetItem {
+                session_id: None,
+                trajectory: None,
                 id: Some(call.key.clone()),
                 output: call.text.clone(),
                 span_id: Some(span_id),
@@ -357,6 +361,8 @@ mod tests {
 
     fn item(id: Option<&str>, input: Option<&str>) -> DatasetItem {
         DatasetItem {
+            session_id: None,
+            trajectory: None,
             id: id.map(String::from),
             input: input.map(String::from),
             output: "the baseline's answer".into(),
@@ -434,6 +440,8 @@ mod tests {
             (vec![], "no items"),
             (
                 vec![DatasetItem {
+                    session_id: None,
+                    trajectory: None,
                     span_id: None,
                     ..item(None, Some("x"))
                 }],

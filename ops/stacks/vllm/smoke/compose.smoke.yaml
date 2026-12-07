@@ -1,6 +1,7 @@
-# The smoke test's override: vLLM replaced by a CPU stand-in that emits vLLM's span and metric
-# shapes (fake_vllm.py), so the rest of the stack runs anywhere. The real vLLM container is not
-# exercised here: that needs a GPU runner.
+# The smoke test's override: vLLM and the GPUs' exporter replaced by CPU stand-ins that emit
+# their span and metric shapes (fake_vllm.py, fake_dcgm.py), so the rest of the stack runs
+# anywhere. The real vLLM and dcgm-exporter containers are not exercised here: they need a GPU
+# runner.
 services:
   vllm:
     image: docker.io/library/python:${PYTHON_VERSION:-3.12.12-slim}
@@ -11,4 +12,13 @@ services:
     volumes:
       - ./smoke:/smoke:ro
     ipc: !reset null
+    deploy: !reset {}
+
+  dcgm-exporter:
+    image: docker.io/library/python:${PYTHON_VERSION:-3.12.12-slim}
+    command: ["python3", "-u", "/smoke/fake_dcgm.py"]
+    entrypoint: []
+    volumes:
+      - ./smoke:/smoke:ro
+    cap_add: !reset []
     deploy: !reset {}

@@ -297,7 +297,8 @@ async fn an_unauthenticated_export_is_a_401_status() {
 async fn what_evald_does_not_serve_is_refused_as_otlp_too() {
     let dir = tempfile::tempdir().unwrap();
     let app = evald::ingest::router(store(dir.path()));
-    // An exporter configured for every signal also posts metrics: refused, not a false 200.
+    // An exporter configured for every signal also posts metrics. With the metrics store off
+    // (one-shot opens, and this store): refused, not a false 200.
     let r = send(app.clone(), post("/v1/metrics", PB, &b""[..])).await;
     assert!(r.status.is_client_error(), "{}", r.status);
     let s = RpcStatus::decode(r.body.as_slice()).unwrap();

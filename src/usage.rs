@@ -854,6 +854,7 @@ mod tests {
         use crate::{DataType, ScoreSource};
         let u = UsageMetrics::new(&cfg(100));
         let score = |name: &str, v: f64, target: ScoreTarget| Score {
+            reviewer: None,
             id: format!("{name}-{v}"),
             target,
             name: name.into(),

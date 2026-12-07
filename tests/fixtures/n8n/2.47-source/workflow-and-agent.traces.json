@@ -1,0 +1,1636 @@
+{
+ "resourceSpans": [
+  {
+   "resource": {
+    "attributes": [
+     {
+      "key": "service.name",
+      "value": {
+       "stringValue": "n8n"
+      }
+     },
+     {
+      "key": "service.version",
+      "value": {
+       "stringValue": "2.47.7"
+      }
+     },
+     {
+      "key": "n8n.instance.id",
+      "value": {
+       "stringValue": "4c1a0e2bd2f8"
+      }
+     },
+     {
+      "key": "n8n.instance.role",
+      "value": {
+       "stringValue": "main"
+      }
+     }
+    ]
+   },
+   "scopeSpans": [
+    {
+     "scope": {
+      "name": "n8n-workflow"
+     },
+     "spans": [
+      {
+       "traceId": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+       "spanId": "1000000000000001",
+       "name": "workflow.execute",
+       "kind": 1,
+       "startTimeUnixNano": "1763200000000000000",
+       "endTimeUnixNano": "1763200004200000000",
+       "attributes": [
+        {
+         "key": "n8n.workflow.name",
+         "value": {
+          "stringValue": "Support bot"
+         }
+        },
+        {
+         "key": "n8n.workflow.version_id",
+         "value": {
+          "stringValue": "6f0c2b7e-v12"
+         }
+        },
+        {
+         "key": "n8n.workflow.node_count",
+         "value": {
+          "intValue": "7"
+         }
+        },
+        {
+         "key": "n8n.project.id",
+         "value": {
+          "stringValue": "pRj0x1"
+         }
+        },
+        {
+         "key": "n8n.execution.id",
+         "value": {
+          "stringValue": "1042"
+         }
+        },
+        {
+         "key": "n8n.workflow.id",
+         "value": {
+          "stringValue": "wfSupport01"
+         }
+        },
+        {
+         "key": "n8n.workflow.name",
+         "value": {
+          "stringValue": "Support bot"
+         }
+        },
+        {
+         "key": "n8n.project.id",
+         "value": {
+          "stringValue": "pRj0x1"
+         }
+        },
+        {
+         "key": "n8n.execution.mode",
+         "value": {
+          "stringValue": "webhook"
+         }
+        },
+        {
+         "key": "n8n.execution.status",
+         "value": {
+          "stringValue": "waiting"
+         }
+        },
+        {
+         "key": "n8n.execution.is_retry",
+         "value": {
+          "boolValue": false
+         }
+        }
+       ],
+       "status": {
+        "code": 1
+       }
+      },
+      {
+       "traceId": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+       "spanId": "2000000000000001",
+       "name": "node.execute",
+       "kind": 1,
+       "startTimeUnixNano": "1763200000005000000",
+       "endTimeUnixNano": "1763200000020000000",
+       "attributes": [
+        {
+         "key": "n8n.node.id",
+         "value": {
+          "stringValue": "0a1d-webhook"
+         }
+        },
+        {
+         "key": "n8n.node.name",
+         "value": {
+          "stringValue": "Webhook"
+         }
+        },
+        {
+         "key": "n8n.node.type",
+         "value": {
+          "stringValue": "n8n-nodes-base.webhook"
+         }
+        },
+        {
+         "key": "n8n.node.type_version",
+         "value": {
+          "intValue": "2"
+         }
+        },
+        {
+         "key": "n8n.execution.id",
+         "value": {
+          "stringValue": "1042"
+         }
+        },
+        {
+         "key": "n8n.workflow.id",
+         "value": {
+          "stringValue": "wfSupport01"
+         }
+        },
+        {
+         "key": "n8n.workflow.name",
+         "value": {
+          "stringValue": "Support bot"
+         }
+        },
+        {
+         "key": "n8n.project.id",
+         "value": {
+          "stringValue": "pRj0x1"
+         }
+        },
+        {
+         "key": "n8n.node.items.input",
+         "value": {
+          "intValue": "0"
+         }
+        },
+        {
+         "key": "n8n.node.items.output",
+         "value": {
+          "intValue": "1"
+         }
+        }
+       ],
+       "status": {
+        "code": 1
+       },
+       "parentSpanId": "1000000000000001"
+      },
+      {
+       "traceId": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+       "spanId": "2000000000000002",
+       "name": "node.execute",
+       "kind": 1,
+       "startTimeUnixNano": "1763200000025000000",
+       "endTimeUnixNano": "1763200004100000000",
+       "attributes": [
+        {
+         "key": "n8n.node.id",
+         "value": {
+          "stringValue": "3b9f2c10-agent"
+         }
+        },
+        {
+         "key": "n8n.node.name",
+         "value": {
+          "stringValue": "AI Agent"
+         }
+        },
+        {
+         "key": "n8n.node.type",
+         "value": {
+          "stringValue": "@n8n/n8n-nodes-langchain.agent"
+         }
+        },
+        {
+         "key": "n8n.node.type_version",
+         "value": {
+          "intValue": "2"
+         }
+        },
+        {
+         "key": "n8n.execution.id",
+         "value": {
+          "stringValue": "1042"
+         }
+        },
+        {
+         "key": "n8n.workflow.id",
+         "value": {
+          "stringValue": "wfSupport01"
+         }
+        },
+        {
+         "key": "n8n.workflow.name",
+         "value": {
+          "stringValue": "Support bot"
+         }
+        },
+        {
+         "key": "n8n.project.id",
+         "value": {
+          "stringValue": "pRj0x1"
+         }
+        },
+        {
+         "key": "n8n.node.items.input",
+         "value": {
+          "intValue": "1"
+         }
+        },
+        {
+         "key": "n8n.node.items.output",
+         "value": {
+          "intValue": "1"
+         }
+        },
+        {
+         "key": "gen_ai.operation.name",
+         "value": {
+          "stringValue": "invoke_agent"
+         }
+        },
+        {
+         "key": "gen_ai.agent.name",
+         "value": {
+          "stringValue": "AI Agent"
+         }
+        },
+        {
+         "key": "gen_ai.agent.id",
+         "value": {
+          "stringValue": "3b9f2c10-agent"
+         }
+        },
+        {
+         "key": "gen_ai.provider.name",
+         "value": {
+          "stringValue": "openai"
+         }
+        },
+        {
+         "key": "gen_ai.request.model",
+         "value": {
+          "stringValue": "gpt-4o-mini"
+         }
+        },
+        {
+         "key": "gen_ai.response.model",
+         "value": {
+          "stringValue": "gpt-4o-mini-2024-07-18"
+         }
+        },
+        {
+         "key": "gen_ai.usage.input_tokens",
+         "value": {
+          "intValue": "1500"
+         }
+        },
+        {
+         "key": "gen_ai.usage.output_tokens",
+         "value": {
+          "intValue": "300"
+         }
+        }
+       ],
+       "status": {
+        "code": 1
+       },
+       "parentSpanId": "1000000000000001"
+      },
+      {
+       "traceId": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+       "spanId": "2000000000000003",
+       "name": "node.execute",
+       "kind": 1,
+       "startTimeUnixNano": "1763200000030000000",
+       "endTimeUnixNano": "1763200001800000000",
+       "attributes": [
+        {
+         "key": "n8n.node.id",
+         "value": {
+          "stringValue": "5c2e-chat"
+         }
+        },
+        {
+         "key": "n8n.node.name",
+         "value": {
+          "stringValue": "OpenAI Chat Model"
+         }
+        },
+        {
+         "key": "n8n.node.type",
+         "value": {
+          "stringValue": "@n8n/n8n-nodes-langchain.lmChatOpenAi"
+         }
+        },
+        {
+         "key": "n8n.node.type_version",
+         "value": {
+          "intValue": "1"
+         }
+        },
+        {
+         "key": "n8n.execution.id",
+         "value": {
+          "stringValue": "1042"
+         }
+        },
+        {
+         "key": "n8n.workflow.id",
+         "value": {
+          "stringValue": "wfSupport01"
+         }
+        },
+        {
+         "key": "n8n.workflow.name",
+         "value": {
+          "stringValue": "Support bot"
+         }
+        },
+        {
+         "key": "n8n.project.id",
+         "value": {
+          "stringValue": "pRj0x1"
+         }
+        },
+        {
+         "key": "n8n.node.items.input",
+         "value": {
+          "intValue": "1"
+         }
+        },
+        {
+         "key": "n8n.node.items.output",
+         "value": {
+          "intValue": "1"
+         }
+        },
+        {
+         "key": "gen_ai.operation.name",
+         "value": {
+          "stringValue": "chat"
+         }
+        },
+        {
+         "key": "gen_ai.provider.name",
+         "value": {
+          "stringValue": "openai"
+         }
+        },
+        {
+         "key": "gen_ai.request.model",
+         "value": {
+          "stringValue": "gpt-4o-mini"
+         }
+        },
+        {
+         "key": "gen_ai.response.model",
+         "value": {
+          "stringValue": "gpt-4o-mini-2024-07-18"
+         }
+        },
+        {
+         "key": "gen_ai.usage.input_tokens",
+         "value": {
+          "intValue": "1000"
+         }
+        },
+        {
+         "key": "gen_ai.usage.output_tokens",
+         "value": {
+          "intValue": "200"
+         }
+        }
+       ],
+       "status": {
+        "code": 1
+       },
+       "parentSpanId": "1000000000000001"
+      },
+      {
+       "traceId": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+       "spanId": "2000000000000004",
+       "name": "node.execute",
+       "kind": 1,
+       "startTimeUnixNano": "1763200001810000000",
+       "endTimeUnixNano": "1763200002300000000",
+       "attributes": [
+        {
+         "key": "n8n.node.id",
+         "value": {
+          "stringValue": "7d4a-tool"
+         }
+        },
+        {
+         "key": "n8n.node.name",
+         "value": {
+          "stringValue": "Lookup order"
+         }
+        },
+        {
+         "key": "n8n.node.type",
+         "value": {
+          "stringValue": "n8n-nodes-base.httpRequestTool"
+         }
+        },
+        {
+         "key": "n8n.node.type_version",
+         "value": {
+          "intValue": "4"
+         }
+        },
+        {
+         "key": "n8n.execution.id",
+         "value": {
+          "stringValue": "1042"
+         }
+        },
+        {
+         "key": "n8n.workflow.id",
+         "value": {
+          "stringValue": "wfSupport01"
+         }
+        },
+        {
+         "key": "n8n.workflow.name",
+         "value": {
+          "stringValue": "Support bot"
+         }
+        },
+        {
+         "key": "n8n.project.id",
+         "value": {
+          "stringValue": "pRj0x1"
+         }
+        },
+        {
+         "key": "n8n.node.items.input",
+         "value": {
+          "intValue": "1"
+         }
+        },
+        {
+         "key": "n8n.node.items.output",
+         "value": {
+          "intValue": "1"
+         }
+        },
+        {
+         "key": "gen_ai.operation.name",
+         "value": {
+          "stringValue": "execute_tool"
+         }
+        },
+        {
+         "key": "gen_ai.tool.name",
+         "value": {
+          "stringValue": "Lookup order"
+         }
+        }
+       ],
+       "status": {
+        "code": 1
+       },
+       "parentSpanId": "1000000000000001"
+      },
+      {
+       "traceId": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+       "spanId": "2000000000000005",
+       "name": "node.execute",
+       "kind": 1,
+       "startTimeUnixNano": "1763200002310000000",
+       "endTimeUnixNano": "1763200004050000000",
+       "attributes": [
+        {
+         "key": "n8n.node.id",
+         "value": {
+          "stringValue": "5c2e-chat"
+         }
+        },
+        {
+         "key": "n8n.node.name",
+         "value": {
+          "stringValue": "OpenAI Chat Model"
+         }
+        },
+        {
+         "key": "n8n.node.type",
+         "value": {
+          "stringValue": "@n8n/n8n-nodes-langchain.lmChatOpenAi"
+         }
+        },
+        {
+         "key": "n8n.node.type_version",
+         "value": {
+          "intValue": "1"
+         }
+        },
+        {
+         "key": "n8n.execution.id",
+         "value": {
+          "stringValue": "1042"
+         }
+        },
+        {
+         "key": "n8n.workflow.id",
+         "value": {
+          "stringValue": "wfSupport01"
+         }
+        },
+        {
+         "key": "n8n.workflow.name",
+         "value": {
+          "stringValue": "Support bot"
+         }
+        },
+        {
+         "key": "n8n.project.id",
+         "value": {
+          "stringValue": "pRj0x1"
+         }
+        },
+        {
+         "key": "n8n.node.items.input",
+         "value": {
+          "intValue": "1"
+         }
+        },
+        {
+         "key": "n8n.node.items.output",
+         "value": {
+          "intValue": "1"
+         }
+        },
+        {
+         "key": "gen_ai.operation.name",
+         "value": {
+          "stringValue": "chat"
+         }
+        },
+        {
+         "key": "gen_ai.provider.name",
+         "value": {
+          "stringValue": "openai"
+         }
+        },
+        {
+         "key": "gen_ai.request.model",
+         "value": {
+          "stringValue": "gpt-4o-mini"
+         }
+        },
+        {
+         "key": "gen_ai.response.model",
+         "value": {
+          "stringValue": "gpt-4o-mini-2024-07-18"
+         }
+        },
+        {
+         "key": "gen_ai.usage.input_tokens",
+         "value": {
+          "intValue": "500"
+         }
+        },
+        {
+         "key": "gen_ai.usage.output_tokens",
+         "value": {
+          "intValue": "100"
+         }
+        }
+       ],
+       "status": {
+        "code": 1
+       },
+       "parentSpanId": "1000000000000001"
+      },
+      {
+       "traceId": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+       "spanId": "2000000000000006",
+       "name": "node.execute",
+       "kind": 1,
+       "startTimeUnixNano": "1763200004110000000",
+       "endTimeUnixNano": "1763200004190000000",
+       "attributes": [
+        {
+         "key": "n8n.node.id",
+         "value": {
+          "stringValue": "9e8f-wait"
+         }
+        },
+        {
+         "key": "n8n.node.name",
+         "value": {
+          "stringValue": "Wait"
+         }
+        },
+        {
+         "key": "n8n.node.type",
+         "value": {
+          "stringValue": "n8n-nodes-base.wait"
+         }
+        },
+        {
+         "key": "n8n.node.type_version",
+         "value": {
+          "intValue": "1"
+         }
+        },
+        {
+         "key": "n8n.execution.id",
+         "value": {
+          "stringValue": "1042"
+         }
+        },
+        {
+         "key": "n8n.workflow.id",
+         "value": {
+          "stringValue": "wfSupport01"
+         }
+        },
+        {
+         "key": "n8n.workflow.name",
+         "value": {
+          "stringValue": "Support bot"
+         }
+        },
+        {
+         "key": "n8n.project.id",
+         "value": {
+          "stringValue": "pRj0x1"
+         }
+        },
+        {
+         "key": "n8n.node.items.input",
+         "value": {
+          "intValue": "1"
+         }
+        },
+        {
+         "key": "n8n.node.items.output",
+         "value": {
+          "intValue": "1"
+         }
+        }
+       ],
+       "status": {
+        "code": 1
+       },
+       "parentSpanId": "1000000000000001"
+      },
+      {
+       "traceId": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+       "spanId": "1000000000000002",
+       "name": "workflow.execute",
+       "kind": 1,
+       "startTimeUnixNano": "1763200060000000000",
+       "endTimeUnixNano": "1763200060400000000",
+       "attributes": [
+        {
+         "key": "n8n.workflow.name",
+         "value": {
+          "stringValue": "Support bot"
+         }
+        },
+        {
+         "key": "n8n.workflow.version_id",
+         "value": {
+          "stringValue": "6f0c2b7e-v12"
+         }
+        },
+        {
+         "key": "n8n.workflow.node_count",
+         "value": {
+          "intValue": "7"
+         }
+        },
+        {
+         "key": "n8n.project.id",
+         "value": {
+          "stringValue": "pRj0x1"
+         }
+        },
+        {
+         "key": "n8n.execution.id",
+         "value": {
+          "stringValue": "1042"
+         }
+        },
+        {
+         "key": "n8n.workflow.id",
+         "value": {
+          "stringValue": "wfSupport01"
+         }
+        },
+        {
+         "key": "n8n.workflow.name",
+         "value": {
+          "stringValue": "Support bot"
+         }
+        },
+        {
+         "key": "n8n.project.id",
+         "value": {
+          "stringValue": "pRj0x1"
+         }
+        },
+        {
+         "key": "n8n.execution.mode",
+         "value": {
+          "stringValue": "webhook"
+         }
+        },
+        {
+         "key": "n8n.execution.status",
+         "value": {
+          "stringValue": "success"
+         }
+        },
+        {
+         "key": "n8n.execution.is_retry",
+         "value": {
+          "boolValue": false
+         }
+        }
+       ],
+       "status": {
+        "code": 1
+       },
+       "parentSpanId": "1000000000000001",
+       "links": [
+        {
+         "traceId": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+         "spanId": "1000000000000001",
+         "attributes": [
+          {
+           "key": "n8n.continuation.reason",
+           "value": {
+            "stringValue": "resume"
+           }
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "traceId": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+       "spanId": "2000000000000007",
+       "name": "node.execute",
+       "kind": 1,
+       "startTimeUnixNano": "1763200060010000000",
+       "endTimeUnixNano": "1763200060380000000",
+       "attributes": [
+        {
+         "key": "n8n.node.id",
+         "value": {
+          "stringValue": "c3b1-slack"
+         }
+        },
+        {
+         "key": "n8n.node.name",
+         "value": {
+          "stringValue": "Send reply"
+         }
+        },
+        {
+         "key": "n8n.node.type",
+         "value": {
+          "stringValue": "n8n-nodes-base.slack"
+         }
+        },
+        {
+         "key": "n8n.node.type_version",
+         "value": {
+          "intValue": "2"
+         }
+        },
+        {
+         "key": "n8n.execution.id",
+         "value": {
+          "stringValue": "1042"
+         }
+        },
+        {
+         "key": "n8n.workflow.id",
+         "value": {
+          "stringValue": "wfSupport01"
+         }
+        },
+        {
+         "key": "n8n.workflow.name",
+         "value": {
+          "stringValue": "Support bot"
+         }
+        },
+        {
+         "key": "n8n.project.id",
+         "value": {
+          "stringValue": "pRj0x1"
+         }
+        },
+        {
+         "key": "n8n.node.items.input",
+         "value": {
+          "intValue": "1"
+         }
+        },
+        {
+         "key": "n8n.node.items.output",
+         "value": {
+          "intValue": "1"
+         }
+        }
+       ],
+       "status": {
+        "code": 1
+       },
+       "parentSpanId": "1000000000000002"
+      }
+     ]
+    },
+    {
+     "scope": {
+      "name": "@n8n/agents"
+     },
+     "spans": [
+      {
+       "traceId": "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+       "spanId": "3000000000000001",
+       "name": "Support agent.generate",
+       "kind": 1,
+       "startTimeUnixNano": "1763200000000000000",
+       "endTimeUnixNano": "1763200003000000000",
+       "attributes": [
+        {
+         "key": "gen_ai.operation.name",
+         "value": {
+          "stringValue": "invoke_agent"
+         }
+        },
+        {
+         "key": "gen_ai.agent.name",
+         "value": {
+          "stringValue": "Support agent"
+         }
+        },
+        {
+         "key": "gen_ai.agent.id",
+         "value": {
+          "stringValue": "agt_01"
+         }
+        },
+        {
+         "key": "gen_ai.provider.name",
+         "value": {
+          "stringValue": "anthropic"
+         }
+        },
+        {
+         "key": "gen_ai.request.model",
+         "value": {
+          "stringValue": "anthropic/claude-haiku-4-5"
+         }
+        },
+        {
+         "key": "gen_ai.conversation.id",
+         "value": {
+          "stringValue": "thread-77"
+         }
+        },
+        {
+         "key": "gen_ai.prompt",
+         "value": {
+          "stringValue": "{\"agent\":\"Support agent\",\"tool_count\":1,\"tools\":[{\"name\":\"lookup_order\",\"description\":\"Find an order by id\",\"type\":\"local\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"}}}}]}"
+         }
+        },
+        {
+         "key": "ai.telemetry.metadata.agent_id",
+         "value": {
+          "stringValue": "agt_01"
+         }
+        },
+        {
+         "key": "ai.telemetry.metadata.thread_id",
+         "value": {
+          "stringValue": "thread-77"
+         }
+        },
+        {
+         "key": "ai.telemetry.metadata.model_id",
+         "value": {
+          "stringValue": "anthropic/claude-haiku-4-5"
+         }
+        },
+        {
+         "key": "ai.telemetry.metadata.source",
+         "value": {
+          "stringValue": "chat"
+         }
+        },
+        {
+         "key": "ai.telemetry.metadata.project_id",
+         "value": {
+          "stringValue": "pRj0x1"
+         }
+        }
+       ],
+       "status": {
+        "code": 1
+       }
+      },
+      {
+       "traceId": "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+       "spanId": "3000000000000002",
+       "name": "query_memory",
+       "kind": 1,
+       "startTimeUnixNano": "1763200000002000000",
+       "endTimeUnixNano": "1763200000040000000",
+       "attributes": [
+        {
+         "key": "gen_ai.operation.name",
+         "value": {
+          "stringValue": "query_memory"
+         }
+        },
+        {
+         "key": "gen_ai.agent.name",
+         "value": {
+          "stringValue": "Support agent"
+         }
+        }
+       ],
+       "status": {
+        "code": 1
+       },
+       "parentSpanId": "3000000000000001"
+      },
+      {
+       "traceId": "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+       "spanId": "3000000000000003",
+       "name": "ai.generateText",
+       "kind": 1,
+       "startTimeUnixNano": "1763200000050000000",
+       "endTimeUnixNano": "1763200001250000000",
+       "attributes": [
+        {
+         "key": "operation.name",
+         "value": {
+          "stringValue": "ai.generateText Support agent"
+         }
+        },
+        {
+         "key": "ai.operationId",
+         "value": {
+          "stringValue": "ai.generateText"
+         }
+        },
+        {
+         "key": "resource.name",
+         "value": {
+          "stringValue": "Support agent"
+         }
+        },
+        {
+         "key": "ai.telemetry.functionId",
+         "value": {
+          "stringValue": "Support agent"
+         }
+        },
+        {
+         "key": "ai.telemetry.metadata.agent_id",
+         "value": {
+          "stringValue": "agt_01"
+         }
+        },
+        {
+         "key": "ai.telemetry.metadata.thread_id",
+         "value": {
+          "stringValue": "thread-77"
+         }
+        },
+        {
+         "key": "ai.telemetry.metadata.model_id",
+         "value": {
+          "stringValue": "anthropic/claude-haiku-4-5"
+         }
+        },
+        {
+         "key": "ai.telemetry.metadata.source",
+         "value": {
+          "stringValue": "chat"
+         }
+        },
+        {
+         "key": "ai.telemetry.metadata.project_id",
+         "value": {
+          "stringValue": "pRj0x1"
+         }
+        },
+        {
+         "key": "ai.model.provider",
+         "value": {
+          "stringValue": "anthropic.messages"
+         }
+        },
+        {
+         "key": "ai.model.id",
+         "value": {
+          "stringValue": "claude-haiku-4-5"
+         }
+        },
+        {
+         "key": "ai.response.finishReason",
+         "value": {
+          "stringValue": "tool-calls"
+         }
+        },
+        {
+         "key": "ai.usage.inputTokens",
+         "value": {
+          "intValue": "600"
+         }
+        },
+        {
+         "key": "ai.usage.outputTokens",
+         "value": {
+          "intValue": "60"
+         }
+        },
+        {
+         "key": "ai.usage.totalTokens",
+         "value": {
+          "intValue": "660"
+         }
+        }
+       ],
+       "status": {
+        "code": 1
+       },
+       "parentSpanId": "3000000000000001"
+      },
+      {
+       "traceId": "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+       "spanId": "3000000000000004",
+       "name": "ai.generateText.doGenerate",
+       "kind": 1,
+       "startTimeUnixNano": "1763200000055000000",
+       "endTimeUnixNano": "1763200001245000000",
+       "attributes": [
+        {
+         "key": "operation.name",
+         "value": {
+          "stringValue": "ai.generateText.doGenerate Support agent"
+         }
+        },
+        {
+         "key": "ai.operationId",
+         "value": {
+          "stringValue": "ai.generateText.doGenerate"
+         }
+        },
+        {
+         "key": "resource.name",
+         "value": {
+          "stringValue": "Support agent"
+         }
+        },
+        {
+         "key": "ai.telemetry.functionId",
+         "value": {
+          "stringValue": "Support agent"
+         }
+        },
+        {
+         "key": "ai.telemetry.metadata.agent_id",
+         "value": {
+          "stringValue": "agt_01"
+         }
+        },
+        {
+         "key": "ai.telemetry.metadata.thread_id",
+         "value": {
+          "stringValue": "thread-77"
+         }
+        },
+        {
+         "key": "ai.telemetry.metadata.model_id",
+         "value": {
+          "stringValue": "anthropic/claude-haiku-4-5"
+         }
+        },
+        {
+         "key": "ai.telemetry.metadata.source",
+         "value": {
+          "stringValue": "chat"
+         }
+        },
+        {
+         "key": "ai.telemetry.metadata.project_id",
+         "value": {
+          "stringValue": "pRj0x1"
+         }
+        },
+        {
+         "key": "ai.model.provider",
+         "value": {
+          "stringValue": "anthropic.messages"
+         }
+        },
+        {
+         "key": "ai.model.id",
+         "value": {
+          "stringValue": "claude-haiku-4-5"
+         }
+        },
+        {
+         "key": "gen_ai.system",
+         "value": {
+          "stringValue": "anthropic.messages"
+         }
+        },
+        {
+         "key": "gen_ai.request.model",
+         "value": {
+          "stringValue": "claude-haiku-4-5"
+         }
+        },
+        {
+         "key": "ai.response.finishReason",
+         "value": {
+          "stringValue": "tool-calls"
+         }
+        },
+        {
+         "key": "ai.response.model",
+         "value": {
+          "stringValue": "claude-haiku-4-5-20251001"
+         }
+        },
+        {
+         "key": "ai.usage.inputTokens",
+         "value": {
+          "intValue": "600"
+         }
+        },
+        {
+         "key": "ai.usage.outputTokens",
+         "value": {
+          "intValue": "60"
+         }
+        },
+        {
+         "key": "ai.usage.totalTokens",
+         "value": {
+          "intValue": "660"
+         }
+        },
+        {
+         "key": "gen_ai.response.finish_reasons",
+         "value": {
+          "arrayValue": {
+           "values": [
+            {
+             "stringValue": "tool-calls"
+            }
+           ]
+          }
+         }
+        },
+        {
+         "key": "gen_ai.response.id",
+         "value": {
+          "stringValue": "msg_0004"
+         }
+        },
+        {
+         "key": "gen_ai.response.model",
+         "value": {
+          "stringValue": "claude-haiku-4-5-20251001"
+         }
+        },
+        {
+         "key": "gen_ai.usage.input_tokens",
+         "value": {
+          "intValue": "600"
+         }
+        },
+        {
+         "key": "gen_ai.usage.output_tokens",
+         "value": {
+          "intValue": "60"
+         }
+        }
+       ],
+       "status": {
+        "code": 1
+       },
+       "parentSpanId": "3000000000000003"
+      },
+      {
+       "traceId": "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+       "spanId": "3000000000000005",
+       "name": "execute_tool lookup_order",
+       "kind": 1,
+       "startTimeUnixNano": "1763200001260000000",
+       "endTimeUnixNano": "1763200001500000000",
+       "attributes": [
+        {
+         "key": "operation.name",
+         "value": {
+          "stringValue": "ai.toolCall Support agent"
+         }
+        },
+        {
+         "key": "ai.operationId",
+         "value": {
+          "stringValue": "ai.toolCall"
+         }
+        },
+        {
+         "key": "resource.name",
+         "value": {
+          "stringValue": "Support agent"
+         }
+        },
+        {
+         "key": "ai.telemetry.functionId",
+         "value": {
+          "stringValue": "Support agent"
+         }
+        },
+        {
+         "key": "ai.telemetry.metadata.agent_id",
+         "value": {
+          "stringValue": "agt_01"
+         }
+        },
+        {
+         "key": "ai.telemetry.metadata.thread_id",
+         "value": {
+          "stringValue": "thread-77"
+         }
+        },
+        {
+         "key": "ai.telemetry.metadata.model_id",
+         "value": {
+          "stringValue": "anthropic/claude-haiku-4-5"
+         }
+        },
+        {
+         "key": "ai.telemetry.metadata.source",
+         "value": {
+          "stringValue": "chat"
+         }
+        },
+        {
+         "key": "ai.telemetry.metadata.project_id",
+         "value": {
+          "stringValue": "pRj0x1"
+         }
+        },
+        {
+         "key": "gen_ai.operation.name",
+         "value": {
+          "stringValue": "execute_tool"
+         }
+        },
+        {
+         "key": "gen_ai.tool.name",
+         "value": {
+          "stringValue": "lookup_order"
+         }
+        },
+        {
+         "key": "gen_ai.tool.call.id",
+         "value": {
+          "stringValue": "toolu_01"
+         }
+        },
+        {
+         "key": "gen_ai.agent.name",
+         "value": {
+          "stringValue": "Support agent"
+         }
+        },
+        {
+         "key": "ai.toolCall.name",
+         "value": {
+          "stringValue": "lookup_order"
+         }
+        },
+        {
+         "key": "ai.toolCall.id",
+         "value": {
+          "stringValue": "toolu_01"
+         }
+        },
+        {
+         "key": "ai.toolCall.args",
+         "value": {
+          "stringValue": "{\"order_id\":\"A-1001\"}"
+         }
+        },
+        {
+         "key": "gen_ai.tool.call.arguments",
+         "value": {
+          "stringValue": "{\"order_id\":\"A-1001\"}"
+         }
+        },
+        {
+         "key": "ai.toolCall.result",
+         "value": {
+          "stringValue": "{\"status\":\"shipped\"}"
+         }
+        },
+        {
+         "key": "gen_ai.tool.call.result",
+         "value": {
+          "stringValue": "{\"status\":\"shipped\"}"
+         }
+        }
+       ],
+       "status": {
+        "code": 1
+       },
+       "parentSpanId": "3000000000000001"
+      },
+      {
+       "traceId": "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+       "spanId": "3000000000000006",
+       "name": "ai.generateText",
+       "kind": 1,
+       "startTimeUnixNano": "1763200001510000000",
+       "endTimeUnixNano": "1763200002950000000",
+       "attributes": [
+        {
+         "key": "operation.name",
+         "value": {
+          "stringValue": "ai.generateText Support agent"
+         }
+        },
+        {
+         "key": "ai.operationId",
+         "value": {
+          "stringValue": "ai.generateText"
+         }
+        },
+        {
+         "key": "resource.name",
+         "value": {
+          "stringValue": "Support agent"
+         }
+        },
+        {
+         "key": "ai.telemetry.functionId",
+         "value": {
+          "stringValue": "Support agent"
+         }
+        },
+        {
+         "key": "ai.telemetry.metadata.agent_id",
+         "value": {
+          "stringValue": "agt_01"
+         }
+        },
+        {
+         "key": "ai.telemetry.metadata.thread_id",
+         "value": {
+          "stringValue": "thread-77"
+         }
+        },
+        {
+         "key": "ai.telemetry.metadata.model_id",
+         "value": {
+          "stringValue": "anthropic/claude-haiku-4-5"
+         }
+        },
+        {
+         "key": "ai.telemetry.metadata.source",
+         "value": {
+          "stringValue": "chat"
+         }
+        },
+        {
+         "key": "ai.telemetry.metadata.project_id",
+         "value": {
+          "stringValue": "pRj0x1"
+         }
+        },
+        {
+         "key": "ai.model.provider",
+         "value": {
+          "stringValue": "anthropic.messages"
+         }
+        },
+        {
+         "key": "ai.model.id",
+         "value": {
+          "stringValue": "claude-haiku-4-5"
+         }
+        },
+        {
+         "key": "ai.response.finishReason",
+         "value": {
+          "stringValue": "stop"
+         }
+        },
+        {
+         "key": "ai.usage.inputTokens",
+         "value": {
+          "intValue": "700"
+         }
+        },
+        {
+         "key": "ai.usage.outputTokens",
+         "value": {
+          "intValue": "80"
+         }
+        },
+        {
+         "key": "ai.usage.totalTokens",
+         "value": {
+          "intValue": "780"
+         }
+        }
+       ],
+       "status": {
+        "code": 1
+       },
+       "parentSpanId": "3000000000000001"
+      },
+      {
+       "traceId": "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+       "spanId": "3000000000000007",
+       "name": "ai.generateText.doGenerate",
+       "kind": 1,
+       "startTimeUnixNano": "1763200001515000000",
+       "endTimeUnixNano": "1763200002945000000",
+       "attributes": [
+        {
+         "key": "operation.name",
+         "value": {
+          "stringValue": "ai.generateText.doGenerate Support agent"
+         }
+        },
+        {
+         "key": "ai.operationId",
+         "value": {
+          "stringValue": "ai.generateText.doGenerate"
+         }
+        },
+        {
+         "key": "resource.name",
+         "value": {
+          "stringValue": "Support agent"
+         }
+        },
+        {
+         "key": "ai.telemetry.functionId",
+         "value": {
+          "stringValue": "Support agent"
+         }
+        },
+        {
+         "key": "ai.telemetry.metadata.agent_id",
+         "value": {
+          "stringValue": "agt_01"
+         }
+        },
+        {
+         "key": "ai.telemetry.metadata.thread_id",
+         "value": {
+          "stringValue": "thread-77"
+         }
+        },
+        {
+         "key": "ai.telemetry.metadata.model_id",
+         "value": {
+          "stringValue": "anthropic/claude-haiku-4-5"
+         }
+        },
+        {
+         "key": "ai.telemetry.metadata.source",
+         "value": {
+          "stringValue": "chat"
+         }
+        },
+        {
+         "key": "ai.telemetry.metadata.project_id",
+         "value": {
+          "stringValue": "pRj0x1"
+         }
+        },
+        {
+         "key": "ai.model.provider",
+         "value": {
+          "stringValue": "anthropic.messages"
+         }
+        },
+        {
+         "key": "ai.model.id",
+         "value": {
+          "stringValue": "claude-haiku-4-5"
+         }
+        },
+        {
+         "key": "gen_ai.system",
+         "value": {
+          "stringValue": "anthropic.messages"
+         }
+        },
+        {
+         "key": "gen_ai.request.model",
+         "value": {
+          "stringValue": "claude-haiku-4-5"
+         }
+        },
+        {
+         "key": "ai.response.finishReason",
+         "value": {
+          "stringValue": "stop"
+         }
+        },
+        {
+         "key": "ai.response.model",
+         "value": {
+          "stringValue": "claude-haiku-4-5-20251001"
+         }
+        },
+        {
+         "key": "ai.usage.inputTokens",
+         "value": {
+          "intValue": "700"
+         }
+        },
+        {
+         "key": "ai.usage.outputTokens",
+         "value": {
+          "intValue": "80"
+         }
+        },
+        {
+         "key": "ai.usage.totalTokens",
+         "value": {
+          "intValue": "780"
+         }
+        },
+        {
+         "key": "gen_ai.response.finish_reasons",
+         "value": {
+          "arrayValue": {
+           "values": [
+            {
+             "stringValue": "stop"
+            }
+           ]
+          }
+         }
+        },
+        {
+         "key": "gen_ai.response.id",
+         "value": {
+          "stringValue": "msg_0007"
+         }
+        },
+        {
+         "key": "gen_ai.response.model",
+         "value": {
+          "stringValue": "claude-haiku-4-5-20251001"
+         }
+        },
+        {
+         "key": "gen_ai.usage.input_tokens",
+         "value": {
+          "intValue": "700"
+         }
+        },
+        {
+         "key": "gen_ai.usage.output_tokens",
+         "value": {
+          "intValue": "80"
+         }
+        }
+       ],
+       "status": {
+        "code": 1
+       },
+       "parentSpanId": "3000000000000006"
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

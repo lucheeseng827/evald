@@ -25,6 +25,54 @@ use crate::model::{Dialect, NormalizedSpan, Tokens};
 /// `otel.schema_url`. Raising this pin is a reviewed change with its own tests.
 pub const SEMCONV_VERSION: &str = "1.38.0";
 
+/// Where a span's OTel links are kept: an attribute evald writes, a JSON array with one
+/// `{"trace_id", "span_id"}` object (hex ids) per link, in the order the span sent them, plus
+/// the link's `trace_state` and `attributes` when it has them. A link joins a span to another
+/// that caused it, in the same trace or another: a resumed workflow to the run that paused, a
+/// sub-agent to the agent that started it, a queued job to the request that queued it.
+///
+/// Kept as an attribute, the links ride the WAL, the Parquet blocks, a merge, redaction and
+/// every reader that predates them unchanged, so storing them is not a format change
+/// (docs/FORMAT.md § Changing the format). The `span_links` SQL view reads them back, one row
+/// per link (`crate::sql`). `evald.` keys are evald's: a span that carries links replaces an
+/// attribute a client sent under this name.
+pub const LINKS_ATTRIBUTE: &str = "evald.links";
+
+/// How many of a span's links [`LINKS_ATTRIBUTE`] does not hold: those its SDK dropped
+/// (`dropped_links_count`), those past [`MAX_LINKS`], and those with no valid trace or span
+/// id. Absent when none were lost.
+pub const LINKS_DROPPED_ATTRIBUTE: &str = "evald.links.dropped";
+
+/// The resource attributes a span keeps among its own (`service.name` has a column): the app's
+/// version, which `evald cost --by version` and `eval compare --by version` group by
+/// (`crate::facet`). Every other resource attribute is dropped at ingest, as before. A span's own
+/// attribute of the same name wins.
+pub const RESOURCE_ATTRIBUTES_KEPT: [&str; 1] = ["service.version"];
+
+/// The [`RESOURCE_ATTRIBUTES_KEPT`] a resource carries, to put on each of its spans with
+/// [`keep_resource_attributes`].
+pub fn resource_attributes_kept(resource: &[KeyValue]) -> Vec<(String, Json)> {
+    resource
+        .iter()
+        .filter(|kv| RESOURCE_ATTRIBUTES_KEPT.contains(&kv.key.as_str()))
+        .filter_map(|kv| Some((kv.key.clone(), anyvalue_to_json(kv.value.as_ref()?))))
+        .filter(|(_, v)| !v.is_null())
+        .collect()
+}
+
+/// Put a resource's kept attributes on `span`, never over one of its own.
+pub fn keep_resource_attributes(span: &mut NormalizedSpan, kept: &[(String, Json)]) {
+    for (key, value) in kept {
+        span.raw_attributes
+            .entry(key.clone())
+            .or_insert_with(|| value.clone());
+    }
+}
+
+/// The most links kept per span: the OTel SDKs' default span link limit. A span from an SDK
+/// configured past it keeps its first 128, and counts the rest in [`LINKS_DROPPED_ATTRIBUTE`].
+pub const MAX_LINKS: usize = 128;
+
 /// Flatten an export request (ResourceSpans → ScopeSpans → Span) into normalized
 /// spans, threading resource (`service.name`) and scope (name/version) context down.
 pub fn normalize_request(req: &ExportTraceServiceRequest) -> Vec<NormalizedSpan> {
@@ -37,6 +85,11 @@ pub fn normalize_request(req: &ExportTraceServiceRequest) -> Vec<NormalizedSpan>
             .resource
             .as_ref()
             .and_then(|r| attr_str(&r.attributes, "service.name"));
+        let kept = resource_spans
+            .resource
+            .as_ref()
+            .map(|r| resource_attributes_kept(&r.attributes))
+            .unwrap_or_default();
         // The OTel semantic-conventions version travels as a `schema_url` on the scope (or,
         // failing that, the resource) — e.g. `https://opentelemetry.io/schemas/1.27.0`. It is
         // the version "pin" for a span's conventions; capture the scope's, else the resource's.
@@ -55,6 +108,10 @@ pub fn normalize_request(req: &ExportTraceServiceRequest) -> Vec<NormalizedSpan>
                     Some(crate::codex::fix_trace_span)
                 } else if crate::gemini_cli::is_trace_scope(service_name.as_deref()) {
                     Some(crate::gemini_cli::fix_trace_span)
+                } else if crate::n8n::is_trace_scope(scope_name.as_deref()) {
+                    Some(crate::n8n::fix_trace_span)
+                } else if crate::opencode::is_trace_scope(service_name.as_deref()) {
+                    Some(crate::opencode::fix_trace_span)
                 } else {
                     None
                 };
@@ -74,6 +131,7 @@ pub fn normalize_request(req: &ExportTraceServiceRequest) -> Vec<NormalizedSpan>
                         .entry("otel.schema_url".to_string())
                         .or_insert_with(|| Json::String(su.clone()));
                 }
+                keep_resource_attributes(&mut normalized, &kept);
                 if let Some(fix) = fix {
                     fix(&mut normalized);
                 }
@@ -212,6 +270,7 @@ pub fn normalize_span(
         scope_version,
         raw_attributes: raw_attributes(a),
     };
+    store_links(span, &mut normalized.raw_attributes);
     // Agent and tool spans: canonical keys, and an in-process agent's aggregate usage set aside
     // so it is not counted (or priced) a second time.
     crate::agent::normalize(&mut normalized);
@@ -277,6 +336,44 @@ fn detect_dialect(attrs: &[KeyValue]) -> Dialect {
         (true, false) => Dialect::OpenInference,
         (false, true) => Dialect::GenAi,
         (false, false) => Dialect::Unknown,
+    }
+}
+
+/// Keep `span`'s OTel links under [`LINKS_ATTRIBUTE`] (and what it lost under
+/// [`LINKS_DROPPED_ATTRIBUTE`]). A span with no links, and none dropped, is left as it was.
+fn store_links(span: &Span, raw: &mut BTreeMap<String, Json>) {
+    if span.links.is_empty() && span.dropped_links_count == 0 {
+        return;
+    }
+    // A trace id is 16 bytes and a span id 8, neither all zero (the W3C invalid ids): a link
+    // without both points nowhere.
+    let valid = |id: &[u8], len: usize| id.len() == len && id.iter().any(|b| *b != 0);
+    let mut dropped = u64::from(span.dropped_links_count);
+    let mut links = Vec::new();
+    for link in &span.links {
+        if links.len() == MAX_LINKS || !valid(&link.trace_id, 16) || !valid(&link.span_id, 8) {
+            dropped += 1;
+            continue;
+        }
+        let mut entry = serde_json::Map::new();
+        entry.insert("trace_id".into(), Json::String(hex::encode(&link.trace_id)));
+        entry.insert("span_id".into(), Json::String(hex::encode(&link.span_id)));
+        if !link.trace_state.is_empty() {
+            entry.insert("trace_state".into(), Json::String(link.trace_state.clone()));
+        }
+        if !link.attributes.is_empty() {
+            let attributes = raw_attributes(&link.attributes).into_iter().collect();
+            entry.insert("attributes".into(), Json::Object(attributes));
+        }
+        links.push(Json::Object(entry));
+    }
+    raw.remove(LINKS_ATTRIBUTE);
+    raw.remove(LINKS_DROPPED_ATTRIBUTE);
+    if !links.is_empty() {
+        raw.insert(LINKS_ATTRIBUTE.into(), Json::Array(links));
+    }
+    if dropped > 0 {
+        raw.insert(LINKS_DROPPED_ATTRIBUTE.into(), Json::from(dropped));
     }
 }
 
@@ -796,6 +893,102 @@ mod tests {
         assert_eq!(n.raw_attributes["int"], Json::from(7));
         assert_eq!(n.raw_attributes["flag"], Json::Bool(true));
         assert_eq!(n.raw_attributes["dbl"], Json::from(1.5));
+    }
+
+    fn link(
+        trace: u8,
+        span: u8,
+        attributes: Vec<KeyValue>,
+    ) -> opentelemetry_proto::tonic::trace::v1::span::Link {
+        opentelemetry_proto::tonic::trace::v1::span::Link {
+            trace_id: vec![trace; 16],
+            span_id: vec![span; 8],
+            attributes,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_span_s_links_are_kept_in_order_with_their_attributes() {
+        let mut span = span_with(vec![s("app", "x")]);
+        let mut first = link(
+            0xaa,
+            0x0b,
+            vec![s("link.kind", "resumed_from"), i("attempt", 2)],
+        );
+        first.trace_state = "vendor=1".into();
+        span.links = vec![first, link(0xcc, 0x0d, vec![])];
+        let n = normalize_span(&span, None, None, None);
+        assert_eq!(
+            n.raw_attributes[LINKS_ATTRIBUTE],
+            serde_json::json!([
+                {
+                    "trace_id": "aa".repeat(16),
+                    "span_id": "0b".repeat(8),
+                    "trace_state": "vendor=1",
+                    "attributes": {"attempt": 2, "link.kind": "resumed_from"},
+                },
+                {"trace_id": "cc".repeat(16), "span_id": "0d".repeat(8)},
+            ])
+        );
+        assert!(!n.raw_attributes.contains_key(LINKS_DROPPED_ATTRIBUTE));
+        // The span's own attributes are untouched.
+        assert_eq!(n.raw_attributes["app"], Json::String("x".into()));
+    }
+
+    #[test]
+    fn a_span_with_no_links_gets_no_links_attribute() {
+        let n = norm(vec![s("app", "x")]);
+        assert!(!n.raw_attributes.contains_key(LINKS_ATTRIBUTE));
+        assert!(!n.raw_attributes.contains_key(LINKS_DROPPED_ATTRIBUTE));
+        // A client's attribute of that name, on a span with no links, is kept as sent.
+        let n = norm(vec![s(LINKS_ATTRIBUTE, "theirs")]);
+        assert_eq!(
+            n.raw_attributes[LINKS_ATTRIBUTE],
+            Json::String("theirs".into())
+        );
+    }
+
+    #[test]
+    fn links_replace_a_client_attribute_of_the_reserved_name() {
+        let mut span = span_with(vec![
+            s(LINKS_ATTRIBUTE, "forged"),
+            i(LINKS_DROPPED_ATTRIBUTE, 9),
+        ]);
+        span.links = vec![link(0xaa, 0x0b, vec![])];
+        let n = normalize_span(&span, None, None, None);
+        assert_eq!(
+            n.raw_attributes[LINKS_ATTRIBUTE],
+            serde_json::json!([{"trace_id": "aa".repeat(16), "span_id": "0b".repeat(8)}])
+        );
+        assert!(!n.raw_attributes.contains_key(LINKS_DROPPED_ATTRIBUTE));
+    }
+
+    #[test]
+    fn links_past_the_cap_or_with_invalid_ids_are_counted_as_dropped() {
+        let mut span = span_with(vec![]);
+        // One link with an all-zero trace id and one with a short span id, then 130 valid ones.
+        let mut short = link(1, 0xff, vec![]);
+        short.span_id = vec![1; 4];
+        span.links = vec![link(0, 0xff, vec![]), short];
+        span.links
+            .extend((0..130).map(|k| link(1, k as u8 + 1, vec![])));
+        span.dropped_links_count = 5;
+        let n = normalize_span(&span, None, None, None);
+        let kept = n.raw_attributes[LINKS_ATTRIBUTE].as_array().unwrap();
+        assert_eq!(kept.len(), MAX_LINKS);
+        // The invalid ones are skipped, and the first valid links are the ones kept.
+        assert_eq!(kept[0]["span_id"], "01".repeat(8));
+        assert_eq!(kept[127]["span_id"], "80".repeat(8));
+        // 2 past the cap, 2 invalid, 5 the SDK dropped.
+        assert_eq!(n.raw_attributes[LINKS_DROPPED_ATTRIBUTE], Json::from(9));
+
+        // Only dropped ones: the count, and no empty list.
+        let mut span = span_with(vec![]);
+        span.dropped_links_count = 3;
+        let n = normalize_span(&span, None, None, None);
+        assert!(!n.raw_attributes.contains_key(LINKS_ATTRIBUTE));
+        assert_eq!(n.raw_attributes[LINKS_DROPPED_ATTRIBUTE], Json::from(3));
     }
 
     #[test]

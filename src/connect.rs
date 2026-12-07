@@ -75,6 +75,11 @@ impl Target {
         format!("http://{}:{}", self.host, self.http_port)
     }
 
+    /// evald's MCP endpoint, `POST /mcp` on the HTTP port.
+    pub fn mcp_url(&self) -> String {
+        format!("{}/mcp", self.http_endpoint())
+    }
+
     fn grpc_endpoint(&self) -> String {
         format!("http://{}:{}", self.host, self.grpc_port)
     }

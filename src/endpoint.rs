@@ -31,6 +31,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 /// The wire API an endpoint speaks.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Api {
@@ -51,6 +52,7 @@ impl Api {
 
 /// How a judge asks the endpoint for a JSON score. The reply is parsed tolerantly whatever the
 /// mode, so `none` still works with a model that follows the prompt's JSON instruction.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StructuredOutput {
@@ -90,6 +92,7 @@ fn default_max_in_flight() -> usize {
 }
 
 /// One `endpoints:` entry, as written.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EndpointSpec {

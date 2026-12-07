@@ -106,7 +106,73 @@ function depthOf(span: Span, byId: Map<string, Span>): number {
   return d;
 }
 
-function SpanTree({ trace, spans, spanId, onSelect }: { trace?: TraceRow; spans: Span[]; spanId: string | null; onSelect: (id: string) => void }) {
+/** One trace's span tree and the selected span's detail, as the Traces view shows them: for a
+ * view that links to a trace (Sessions). */
+export function TraceDetail({ traceId, spanId: initialSpan }: { traceId: string; spanId?: string }) {
+  const [spans, setSpans] = useState<Span[]>([]);
+  const [scores, setScores] = useState<Score[]>([]);
+  const [spanId, setSpanId] = useState<string | null>(null);
+  // Loading, loaded (perhaps with no spans) and failed are told apart: a failed read says so
+  // and can be tried again, rather than waiting on "select a trace".
+  const [failed, setFailed] = useState<string | null>(null);
+  const [loaded, setLoaded] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    let cancelled = false;
+    setSpanId(null);
+    setSpans([]);
+    setFailed(null);
+    setLoaded(false);
+    api<Span[]>("/v1/traces/" + encodeURIComponent(traceId))
+      .then((next) => {
+        if (cancelled) return;
+        setSpans(next);
+        setLoaded(true);
+        // A view that links to one span (Evals) opens the trace with it picked.
+        if (initialSpan && next.some((s) => s.span_id === initialSpan)) setSpanId(initialSpan);
+      })
+      .catch((e) => { if (!cancelled) setFailed((e as Error).message || "the trace could not be read"); });
+    return () => { cancelled = true; };
+  }, [traceId, initialSpan, attempt]);
+  // Only the selected span's scores (GET /v1/scores?span_id=), read when it is picked: not the
+  // whole score store on every trace opened.
+  useEffect(() => {
+    let cancelled = false;
+    setScores([]);
+    if (!spanId) return;
+    api<Score[]>("/v1/scores?span_id=" + encodeURIComponent(spanId))
+      .then((s) => { if (!cancelled) setScores(s); })
+      .catch(() => { /* the detail shows the span without its scores */ });
+    return () => { cancelled = true; };
+  }, [spanId]);
+  const root = spans.find((s) => s.parent_span_id == null) || spans[0];
+  const sel = spans.find((s) => s.span_id === spanId) || null;
+  if (failed) {
+    return (
+      <Card title="Trace">
+        <div className="mono" style={{ fontSize: 11, color: "var(--eg-faint)", margin: "-4px 0 12px" }}>{traceId}</div>
+        <div className="payload" style={{ color: "var(--eg-danger)" }}>{failed}</div>
+        <button type="button" className="btn sm" style={{ marginTop: 10 }} onClick={() => setAttempt((n) => n + 1)}>Try again</button>
+      </Card>
+    );
+  }
+  if (loaded && !spans.length) {
+    return (
+      <Card title="Trace">
+        <div className="mono" style={{ fontSize: 11, color: "var(--eg-faint)", margin: "-4px 0 12px" }}>{traceId}</div>
+        <Faint>No spans are stored for this trace.</Faint>
+      </Card>
+    );
+  }
+  return (
+    <div className="stack">
+      <SpanTree trace={{ id: traceId, name: root?.name || "Trace" }} spans={spans} spanId={spanId} onSelect={setSpanId} />
+      {sel && <SpanDetail span={sel} scores={scores} />}
+    </div>
+  );
+}
+
+function SpanTree({ trace, spans, spanId, onSelect }: { trace?: { id: string; name: string }; spans: Span[]; spanId: string | null; onSelect: (id: string) => void }) {
   const byId = useMemo(() => { const m = new Map<string, Span>(); for (const s of spans) m.set(s.span_id, s); return m; }, [spans]);
   const rows = spans.map((s) => ({ ...s, _depth: depthOf(s, byId) }));
   return (

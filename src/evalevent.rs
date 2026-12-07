@@ -192,6 +192,7 @@ pub(crate) fn score_from_event(
     };
 
     Some(Score {
+        reviewer: None,
         id: score_id(&trace_id, &span_id, &name, id_time),
         target,
         name,

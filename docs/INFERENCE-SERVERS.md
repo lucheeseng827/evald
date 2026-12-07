@@ -72,6 +72,34 @@ to tokens vLLM generated, vLLM's queue, prefill and decode time, running and wai
 KV-cache use, and evald's own calls, spend and ingest. [`ops/stacks/vllm`](../ops/stacks/vllm)
 runs all of it with one command.
 
+## Server state
+
+Prometheus can draw vLLM's KV cache beside evald's latency, but only by eye on timestamps. evald
+also keeps the servers' and GPUs' metrics itself, one-minute rollups in the SQL `metrics` table
+beside `spans`, so a p95 that spiked at 14:00 sits in one query beside the full KV cache that
+explains it:
+
+```sh
+evald latency --server-state            # the slowest minutes of the last 24 h, by p95
+evald cost gpu-rate --measured --gpu-hour-usd 2.40 --gpus 2 --model <a> --model <b>
+                                        # the GPU bill by model, from measured busy time
+```
+
+None of vLLM, TGI, llama.cpp or NVIDIA's GPU exporter sends metrics over OTLP, so an
+OpenTelemetry Collector scrapes them and sends them on. In
+[`ops/stacks/vllm`](../ops/stacks/vllm) its `prometheus` receiver scrapes vLLM's `/metrics` and
+dcgm-exporter's every 15 s, and a `filter` processor keeps only the `vllm:*` and `DCGM_FI_*`
+series (vLLM's page also carries ~51 Python and HTTP series that evald would only count and
+drop). The stack runs the Collector's contrib distribution, which has both, and dcgm-exporter
+4.9.0 on the GPUs, with `SYS_ADMIN` so it can read the graphics engine's busy share
+(`DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO`). For a server of your own, add its `/metrics` to the
+receiver's `scrape_configs`, and its names to the filter: TGI's are `tgi_*`, llama.cpp's
+`llamacpp:*` (with `--metrics`).
+
+The metrics need on-disk format 2 (`evald migrate` takes a 0.6 store there). What is kept and
+for how long is in [FORMAT.md § Metrics blocks](./FORMAT.md#metrics-blocks); the query is in
+[API.md § Latency beside the server's state](./API.md#latency-beside-the-servers-state).
+
 ## TGI
 
 TGI exports its router's spans over **OTLP/gRPC only** (`--otlp-endpoint`, `--otlp-service-name`),
@@ -90,3 +118,6 @@ A self-hosted model has no list price, so its calls are unpriced until you give 
 `--price-table`. `evald cost gpu-rate` derives a per-token rate from the tokens your own traffic
 used and what the GPUs cost, and `evald cost --reprice-as <hosted model>` shows what the same
 traffic would have cost on a hosted one ([CONFIG.md § `evald cost`](./CONFIG.md#evald-cost)).
+With the GPUs' metrics in the store ([Server state](#server-state)), `gpu-rate --measured` splits
+the bill over several models by their measured busy time, and gives each its own rate
+([CONFIG.md § Measured busy time](./CONFIG.md#measured-busy-time)).

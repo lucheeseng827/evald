@@ -6,6 +6,609 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-07
+
+0.6 is the loop from a production failure back to a test: datasets cut from what failed, agent
+sessions judged on what they did, failures labelled by kind, PR feedback from CI, monitors, a
+review queue, and a coding agent that can curate all of it over MCP. It also ships the first part
+of the 0.7 plan, the LLM-serving metrics store (`POST /v1/metrics`, `latency --server-state`,
+`cost gpu-rate --measured`), which brings **on-disk format 2**.
+
+**Upgrading.** 0.6.0 serves a 0.5 data-dir as it is (format 1), with the metrics store off. To
+turn the metrics store on, take a backup and run `evald migrate`, once you no longer need to roll
+back: 0.5 cannot open a format-2 data-dir ([OPERATIONS.md](./docs/OPERATIONS.md#upgrade)).
+`evald migrate --check` says beforehand whether this binary can take the data-dir over.
+
+### Changed
+- **The built-in price table is refreshed** to LiteLLM `9ab2a1fc` (2026-12-06): 4,791 models,
+  995 added, 145 repriced and 2 dropped upstream since 0.5.1's table. A model upstream dropped
+  is no longer priced unless an operator's `--price-table` names it.
+
+### Added
+- **The `categorical` judge rail: what is failing, and how often** (ROADMAP-0.6 item 5.7,
+  step 1) ([CONFIG.md](./docs/CONFIG.md#labelling-failures-categorical)).
+  - `rail: categorical` with `categories:`, 2 to 30 `{name, description}`, gives each item one
+    label. `criteria:`, if set, says what is being labelled.
+  - **Stored as a label.** Each item's label is a score with `data_type = 'categorical'`, the
+    name in `str_value` and the judge's reason in `comment`, on the item's span, trace or
+    session. `GROUP BY str_value` counts the failures by kind.
+  - **Backfill.** An item that names a stored session or trace is labelled on its goal, its
+    steps and its final answer, as `goal_completion` sees it. Which items are failing is the
+    dataset's choice: `dataset from-sql` over low scores or errored spans.
+  - **One of the names, or an error.** A structured-output endpoint is asked for the name by a
+    JSON schema enum. Any other answer stores no label, counts as `(unlabelled)` in the report,
+    marks its call span an error and is not cached. It is never read as the nearest label.
+  - **No mean, no gate.** The run's aggregate counts the labels (JSON in `str_value`, no
+    `num_value`), so `eval compare` leaves it out. A threshold on a categorical judge is
+    refused. The JSON report's evaluator entry gains `labels`, for this rail only,
+    and the Markdown report (the PR comment) shows the labels and their counts in place of a
+    mean.
+  - Online evals store the label too, on the span or the session.
+- **The 1.0 freeze review covers 0.7, and the deprecation policy is written** (ROADMAP-0.8
+  item 5.2).
+  - **`docs/STABILITY.md`** now holds four more surfaces:
+    - the on-disk format, now format 2 (it still said 1);
+    - metrics intake: the default name patterns, refusals counted, names stored as sent;
+    - the serving metrics `latency --server-state` and `cost gpu-rate --measured` read, pinned
+      to the vLLM, TGI, llama.cpp and dcgm-exporter versions they were read from;
+    - the export layout: `spans/` and `metrics/` by `dt`, and the `evald.export/v1` manifest.
+  - **`tests/fixtures/surface/metrics.txt`**, recorded by `tests/surface.rs`, freezes those
+    patterns and names. Dropping a name a server still sends now fails the build.
+  - **No `gen_ai.*` metric is read by meaning, so none is pinned.** The GenAI metrics have no
+    release (`semantic-conventions-genai`), and they are stored as sent.
+  - **The deprecation policy.** evald's own surface keeps its old spelling beside the new one,
+    warns on stderr, is listed in the release notes, and is removed only in a major version.
+  - **Nothing is deprecated, so nothing is removed before 1.0.** No evald surface had been
+    deprecated: the CLI, HTTP, SQL and metrics fixtures, the variables, the schemas and every
+    release's notes were checked.
+  - **The semconv keys the conventions deprecated are read for all of 1.x.** That covers
+    `gen_ai.system`, the `*_prompt_tokens` names, and the plain and indexed prompt and
+    completion: the OTel GenAI instrumentations still emit them by default.
+  - **An export manifest that omits a defaulted field still reads**, as one written before a
+    field is added must, and a test holds it.
+  - **Every serving metric name recorded as read is read**: a test sends each one alone and
+    checks the minute's row, so a reader that stopped using a name fails, not only the fixture.
+    DCGM's older `DCGM_FI_PROF_GR_ENGINE_ACTIVE` and llama.cpp's two names had no test.
+- **The LLM-serving metrics store, and on-disk format 2** (ROADMAP-0.7 item 4.1, part 1)
+  ([API.md](./docs/API.md#post-v1metrics), [FORMAT.md](./docs/FORMAT.md#format-2-the-metrics-store)).
+  - `POST /v1/metrics` and the gRPC `MetricsService` take OTLP metrics: what vLLM, TGI and
+    llama.cpp servers and the DCGM GPU exporter publish, scraped by a Collector, and the OTel
+    GenAI SDK metrics. Only allowlisted names are kept (`vllm:*`, `tgi_*`, `llamacpp:*`,
+    `DCGM_FI_*`, `gen_ai.*`, and `serve --metrics-allow`); the rest are acknowledged and
+    dropped.
+  - Each stream becomes one row per minute: a gauge's last value, minimum and maximum; a
+    counter's increase, from the cumulative totals it is sent as, with restarts counted from
+    zero; a histogram's increase in count, sum and each bucket; a summary's count and sum. A
+    minute closes 15 s after it ends into a Parquet block under `metrics/`, after a checkpoint
+    of each counter's last value, so a restart picks every counter up where it was.
+  - Acknowledged at the buffer, not a WAL: a crash loses the minutes still open (about
+    75 seconds of samples) and never counts an increase twice; a cumulative counter's next point carries
+    their increase. A clean stop writes them, and exits non-zero if it could not. A resent
+    point changes nothing, delta points included.
+  - Bounded: `--metrics-max-streams` (default 1000 a source a day) and `--metrics-max-sources`
+    (256 a day). Points refused for a cap, for being late, ahead of the clock, malformed or of an
+    unsupported type come back in OTLP `partial_success`; every point is counted in
+    `evald_metric_points_total{outcome}`, and the writes in `evald_metric_*` on `/metrics`.
+  - **On-disk format 2** is format 1 plus `metrics/`. A format-1 data-dir is served as it is,
+    with the metrics store off, and the metrics doors say to run `evald migrate`, which adds
+    `metrics/`, re-stamps the marker and rewrites nothing. 0.5 cannot open a format-2 data-dir,
+    so migrate after a backup, once rollback is behind you. A data-dir with no marker is now
+    stamped as format 1, not the current format.
+  - Merging, `--metrics-retention` and export came in part 2b; `latency --server-state` and the
+    Collector's metrics pipeline in part 3a; and `cost gpu-rate --measured` in part 3b, below.
+- **Latency beside the servers' state, and the Collector that feeds it** (ROADMAP-0.7
+  item 4.1, part 3a) ([API.md](./docs/API.md#latency-beside-the-servers-state),
+  [INFERENCE-SERVERS.md](./docs/INFERENCE-SERVERS.md#server-state)).
+  - `evald latency --server-state [--since 24h]` puts each minute's LLM calls by model, slowest
+    p95 first, beside the peak in that minute of:
+    - the KV cache (`vllm:kv_cache_usage_perc`);
+    - requests running and waiting (vLLM's, TGI's and llama.cpp's gauges);
+    - GPU busy: the busiest GPU's graphics-engine share, under DCGM's 4.9 and older names, or
+      for a GPU that reports none, its utilisation.
+
+    A server that labels no model (TGI, llama.cpp) stands in for a model only in a minute when
+    no labelled server reports it. `--json` adds them as `server_state`. API.md gives the SQL join of p95 and KV cache by
+    minute, and a test runs it word for word.
+  - `ops/stacks/vllm` scrapes vLLM's and the GPUs' metrics into evald:
+    - the Collector's contrib distribution, with a `prometheus` receiver and a `filter` that
+      keeps only `vllm:*` and `DCGM_FI_*`;
+    - dcgm-exporter 4.9.0 on the GPUs.
+
+    The smoke stack adds a CPU stand-in for the exporter. `ops/stacks/smoke.py vllm-cpu` now
+    checks that both servers' series reach evald, none is refused, and the calls join the KV
+    cache by minute.
+  - The 0.7 plan's success criteria, as tests:
+    - S7.1: `tests/server_state.rs`, Collector-shaped vLLM, TGI and DCGM metrics through the
+      store to `--server-state` and the documented join.
+    - S7.3: the day budget, now asserted on the store as built. A day of one vLLM server and an
+      8-GPU node's exporter, written by the store's block writer and collapsed by its day merge,
+      is 4.16 MiB against the 6 MiB budget.
+    - S7.4: `tests/metrics_round_trip.rs`, a format-1 store through `evald migrate`, `backup`,
+      `restore` and `export` with its metrics.
+- **The GPU bill by model, from measured busy time** (ROADMAP-0.7 item 4.1, part 3b)
+  ([CONFIG.md](./docs/CONFIG.md#measured-busy-time)).
+  - `evald cost gpu-rate --measured` splits what the GPUs cost over a window across the models
+    named, by how busy DCGM says the GPUs were, rather than by their tokens. It prints each
+    model's busy GPU-hours, share, cost and its own per-token rate, then a `--price-table`
+    overlay with an entry for each.
+  - Each GPU's busy share in a minute is its graphics engine's, else its utilisation. A minute's
+    busy time goes to the models by their calls' time in flight in it, clipped to the minute.
+    Calls of a model not named, such as a hosted API's, take no share. Idle time, and busy time
+    with none of the models' calls in flight, are spread the same way, so the costs sum to the
+    bill.
+  - It says so when much of the busy time had no named model's calls in flight, when DCGM
+    reports a different number of GPUs from `--gpus`, and when it reports less than 90 % of the
+    window.
+  - S7.2, the 0.7 plan's last success criterion, as a test: `tests/gpu_rate_measured.rs`. Two
+    nodes' exporters (4.9 and older) and two models' calls, beside a hosted model's: the costs
+    sum to the bill, split by the measured busy time.
+- **The metrics store, merged, kept for a window, and exported** (ROADMAP-0.7 item 4.1,
+  part 2b) ([FORMAT.md](./docs/FORMAT.md#metrics-blocks)).
+  - A past hour's minute blocks merge into one hour block (`h-<unix hour>.parquet`), and a past
+    day's blocks into one day block (`d-<unix day>.parquet`), checked every minute. A period
+    merges once it can gain no more blocks: its last minute has closed and its close time has
+    passed. A store then holds about a block per past day rather than 1,440, and a row is
+    rewritten at most twice.
+  - The metrics store has no index, so a merged block names everything it replaced in its footer
+    (`evald.merged_from`: its inputs and theirs, as span merges do), and a block it names is not
+    read. The merge is
+    written whole before anything is removed, and its inputs stay for at least
+    `--cold-merge-grace-secs`, so a query reads each row once at every moment, a crash included.
+    A day merge opens its inputs one at a time, so a day never merged by hour (up to 1,440
+    minute blocks) merges under an ordinary descriptor limit.
+  - `serve --metrics-retention` (default `30d`, `off` keeps everything) removes blocks whose
+    minutes all predate the window. Unlike span `--retention`, it is on by default, as the 0.7
+    plan set it.
+  - `evald export` and `serve --export-to` write the metrics blocks to `metrics/dt=YYYY-MM-DD/`,
+    beside `spans/`, and retire the blocks a merge replaced from the target. `--json` keeps the
+    span blocks' counts at the top level and adds the metrics blocks' under `"metrics"`.
+  - `/metrics` adds `evald_metric_merges_total`, `evald_metric_merged_blocks_total`,
+    `evald_metric_blocks_removed_total{reason}`, `evald_metric_bytes_removed_total{reason}`,
+    `evald_metric_maintenance_failures_total` and the gauge `evald_metric_blocks`.
+  - The format-2 fixture gains the hour block that merges its two minutes, beside them as a
+    merge's grace leaves them. The rest of the fixture is byte for byte as recorded. Format 2 is
+    not yet released, so this extends its definition without a bump.
+- **The metrics store, read and kept** (ROADMAP-0.7 item 4.1, part 2a)
+  ([API.md](./docs/API.md#spans-beside-the-servers-state)).
+  - SQL `metrics`: one row per stream per closed minute, read from the store's blocks, in
+    `POST /v1/sql`, `evald query`, monitors and MCP alike. It joins `spans` on the minute
+    (`CAST(start_unix_nano / 60000000000 AS BIGINT) * 60 = minute_unix`) and the model, so each
+    minute's calls sit beside the server's state in it. Empty on a format-1 data-dir.
+  - `evald backup` and `evald restore` carry the metrics store, its checkpoint included, and
+    restore reports the metric rows it put back. The restore drill posts a minute of vLLM
+    metrics before the backup and fails unless every row comes back.
+  - `tests/fixtures/format-v2/` is a committed format-2 data-dir: the span store of the
+    format-1 recording, plus two closed minutes of a gauge, a counter and a histogram and the
+    checkpoint. `tests/format_freeze.rs` reads it on every run, and a counter resumes from its
+    recorded checkpoint. Recording a fixture now writes the current format's, beside the older
+    ones, never over them.
+- **The console's run-compare view** (ROADMAP item 5.11, part 3)
+  ([API.md](./docs/API.md#eval-runs)).
+  - The Evals view lists the eval runs in the data directory, with each evaluator's mean, and
+    compares any two as `eval compare` does: means, the change, its p-value and interval, and
+    the verdict. It starts on the newest run against the one before it of the same eval.
+  - Under it, each evaluator's items both runs scored, worst change first. An item opens to its
+    trace (a span with the span picked), or to its session's turns.
+  - `GET /v1/eval/runs` and `GET /v1/eval/compare`: the latter is `eval compare --json`'s
+    document, with each evaluator's paired items and what each item is.
+- **Saved SQL queries** (ROADMAP item 5.11, part 2)
+  ([CONFIG.md](./docs/CONFIG.md#evald-queries)).
+  - `<data-dir>/queries/<name>.sql`: one read-only statement each, plain text, saved only if
+    `POST /v1/sql` would run it.
+  - `evald query --save NAME` saves what it ran, `evald query --saved NAME` runs one, and
+    `evald queries` lists them or `--delete`s one, beside a running `serve`.
+  - The console's SQL view lists them, opens one into the editor, saves under a name and
+    deletes, through `GET /v1/queries`, `PUT` and `DELETE /v1/queries/{name}`.
+- **The console's Sessions view, and datasets over HTTP** (ROADMAP item 5.11, part 1)
+  ([API.md](./docs/API.md#datasets)).
+  - Agent sessions with the trajectory columns `evald sessions` prints: turns, steps per turn,
+    LLM and tool calls and their errors, repeated calls, a suspected loop, cost and models.
+    Filter, or show loops only.
+  - A session's traces in order, and each one's span tree, one click away.
+  - Pick sessions and add them to a dataset under `<data_dir>/datasets/`: the same write as
+    `evald dataset from-sql --append` and MCP `add_to_dataset`, recorded in the manifest as a
+    source of kind `ui`.
+  - `GET /v1/datasets` and `POST /v1/datasets/{name}/items`: refused from a page on another
+    site, as every write is.
+- **`evald export` to a bucket, and `serve --export-to`** (ROADMAP item 5.10, part 3)
+  ([OPERATIONS.md](./docs/OPERATIONS.md#straight-to-a-bucket)).
+  - `s3://bucket/prefix` (S3, or an S3-compatible store through `AWS_ENDPOINT_URL`) and
+    `gs://bucket/prefix` (GCS, with an HMAC key), in builds with the new `objstore` feature: the
+    same layout and manifest as `file://`.
+  - Requests are signed with AWS Signature Version 4 (for GCS, its HMAC form) on `sha2` and
+    `hmac`, with no SDK, and go through the egress door: `--offline` and `--egress-allow` apply,
+    and every request is recorded in the egress ledger as purpose `export`.
+  - `serve --export-to URL --export-every SECS` runs the export on a schedule from inside the
+    server, which holds the store the ledger is in; `file://` works there too. A bucket's
+    missing or malformed credentials stop `serve` at startup. `evald export --to s3://…` runs on
+    a store no evald holds, and names `--export-to` when one does.
+  - One run at a time on a bucket, without a lock: the manifest is written on a precondition
+    (S3 `If-None-Match` and `If-Match`, GCS `x-goog-if-generation-match`).
+  - A throttled or briefly unwell store gets the request again: the manifest's GET, the LIST,
+    a block's PUT and a DELETE are sent up to 3 times on 429, 500, 502, 503, 504, a dropped
+    connection or a timeout, after the store's `Retry-After` (at most 10 s) or 1 s and then 2 s.
+    Each try is in the egress ledger. The manifest's PUT is never sent twice.
+- **`evald export`: the cold tier for a warehouse** (ROADMAP item 5.10, part 2)
+  ([OPERATIONS.md](./docs/OPERATIONS.md#export-to-a-warehouse)).
+  - Every committed block, as it is, under `spans/dt=YYYY-MM-DD/`: the Hive layout BigQuery,
+    Athena, Snowflake, DuckDB and Spark read with `dt` as a partition column.
+  - Incremental (a manifest of what is exported), beside a running evald (it reads only the
+    block files), and each span once: a merge's block is written and the blocks it replaced
+    are deleted from the target, a delete recorded before it is made.
+  - The target is the export's alone: one run at a time (a lock at the target), and a directory
+    with other files, a manifest edited to name paths export does not write, or a symbolic link
+    inside it is refused, so nothing is written or deleted outside the target.
+  - `evald.merged_from` on a merge of merged blocks now lists every block it replaces, not only
+    its direct inputs ([FORMAT.md](./docs/FORMAT.md)), so the export and the fleet uploader
+    retire them all.
+  - `file://` targets (buckets: part 3, above).
+- **`evald backup` and `evald restore`** (ROADMAP item 5.10, part 1)
+  ([OPERATIONS.md](./docs/OPERATIONS.md#backup--restore)).
+  - `evald backup --to DIR` takes a cold backup: every file of the data-dir with a SHA-256
+    manifest (`evald-backup.json`, written last). It refuses a store a running evald holds and
+    holds the store while it copies.
+  - `evald restore --from DIR` checks every file against the manifest before it writes anything
+    (a lost WAL segment or a changed block is refused by name, and so is a manifest naming a
+    path outside the backup), writes only into a new or empty data-dir, and opens what it put
+    back, reporting its spans and scores.
+  - `ops/restore-drill.sh` now drills the two commands, including the refusal while serving.
+- **OpenCode's own traces, read and tested; Cursor and Kiro checked** (ROADMAP item 5.9,
+  part 4) ([INSTRUMENTATION.md](./docs/INSTRUMENTATION.md#opencode)).
+  - `tests/opencode.rs` checks evald's reading of an OpenCode 2.3 session turn, built from its
+    source: each model call priced once, its tool call, its session.
+  - Fixed: OpenCode's `LLM.stream` span, the provider stream inside each call, was counted as a
+    second model call with its usage missing. It is now set aside as a copy of the call, and
+    `evald latency` times the call by it: the attempt's span also runs the turn's tools.
+    `evald.timing` (`model` on the timed span, `turn` on the call's) says which span is timed.
+  - Cursor (metrics and logs, server-side) and Kiro (daily metrics, and since 16 November 2026
+    real-time log events) send no traces; the docs say what they send and what evald does
+    with it.
+- **n8n's own traces, read and tested** (ROADMAP item 5.9, part 3)
+  ([INSTRUMENTATION.md](./docs/INSTRUMENTATION.md#n8n)).
+  - A recipe: the `N8N_OTEL_*` variables that send n8n's traces to evald (n8n >= 2.19.0).
+  - `tests/n8n.rs` checks evald's reading of a workflow (chat-model nodes priced once, the AI
+    Agent node's summed usage set aside, tool nodes, the resume's span link) and of an agent of
+    the Agents feature. The spans are built from n8n's tracer source at 2.47, not recorded.
+  - Three fix-ups on n8n's spans: an agent's tool catalog in `gen_ai.prompt` is not taken for
+    its input; `query_memory` is a retriever; and the model and tool calls under an agent are in
+    its thread's session.
+- **Versions from spans: cost and quality per release** (ROADMAP item 5.9, part 2)
+  ([INSTRUMENTATION.md](./docs/INSTRUMENTATION.md#versions-cost-and-quality-per-release)).
+  - Ingest keeps the resource's `service.version` on each span (traces and logs), unless the span
+    has its own. Every other resource attribute is still dropped. Spans ingested before this
+    release have none: nothing backfills it, so they are `(untagged)`.
+  - `evald cost --by version | prompt_version | attr:<key>` splits spend by the app's version,
+    the prompt's (`gen_ai.prompt.version`, else `llm.prompt_template.version`) or any attribute.
+  - `evald eval compare --by version 1.4.0 1.5.0` compares the scores stored on each version's
+    production spans, traces and sessions (online evals, human labels, the API; not eval runs'),
+    with Welch's test per evaluator. The gates and reports work as for two runs. MCP's
+    `compare_runs` and `cost_report` take the same.
+- **OTel span links, stored and queryable** (ROADMAP item 5.9, part 1)
+  ([API.md](./docs/API.md#span-links)).
+  - Before, evald dropped a span's links. Now they are kept with the span as the attribute
+    `evald.links` (hex ids, in order, with each link's attributes), up to 128 a span; the rest
+    are counted in `evald.links.dropped`. The on-disk format is unchanged.
+  - The SQL view `span_links` has one row per link: the span, the span it links to, and the
+    link's attributes. It joins a workflow resumed after a wait (n8n), a sub-agent or a queued
+    job to its cause, from the hot tier and cold Parquet alike.
+- **Service-tier pricing: batch, flex, priority** (ROADMAP item 5.8, part 3)
+  ([INSTRUMENTATION.md](./docs/INSTRUMENTATION.md#service-tiers-batch-flex-priority)).
+  - A span is priced at the rates of the tier it ran on, read from the OpenAI conventions'
+    `service_tier` attributes (the response's before the request's).
+  - The built-in price table keeps LiteLLM's `…_flex`, `…_priority` and `…_batches` rates
+    (749 models), regenerated from the same upstream commit, so no standard price changed.
+  - `evald cost --price-table` re-prices by the same rule.
+- **A `rubric` judge rail: several criteria in one call** (ROADMAP item 5.8, part 2)
+  ([CONFIG.md](./docs/CONFIG.md#several-criteria-in-one-call-rubric)).
+  - A `rubric:` list of `{name, criteria}` (1 to 20) is scored in one call per item, not one
+    judge and one call per criterion.
+  - Each criterion is an evaluator of its own, `<judge name>.<criterion>`, with its own
+    threshold, `eval compare` row and `eval calibrate`. The judge's name scores their mean.
+  - A structured-output endpoint is asked by JSON schema for a `{score, reasoning}` per
+    criterion, all required; other endpoints get the shape in the prompt.
+  - A reply missing a criterion fails that criterion alone, and the next run asks again (a
+    resume of the run restores it as it was). One cache entry per item holds every criterion.
+  - An API that must be sent an output cap (Anthropic's Messages) gets 128 tokens a criterion,
+    never less than its 1,024, so a long rubric's reply is not cut off mid-JSON; budgets count
+    64 output tokens a criterion.
+- **Per-run judge budgets, and `eval run --resume`** (ROADMAP item 5.8, part 1)
+  ([CONFIG.md](./docs/CONFIG.md#budgets-and---resume)).
+  - **`budget: {max_calls, max_cost_usd}`** in the eval YAML, or `--max-calls` and
+    `--max-cost-usd`, cap a run's judge calls. Each call holds its estimated cost before it is
+    sent, and its price from the reported tokens once it returns, so no call is sent that the
+    estimate says would pass the cap.
+  - Costs come from evald's price table, so a run's spend matches its `evald.judge` spans in
+    `evald cost`. A cost cap on a model with no price is refused before any call. `eval run
+    --price-table` adds prices.
+  - **A run its budget stops, or a failed judge call ends,** exits `2` without storing its scores.
+    It keeps its calls (judge spans and the egress ledger) and the judge cache's scores. A
+    stop record, `evald.run.stop`, holds why it stopped, what it spent, and which items each
+    judge scored.
+  - **`eval run --resume <run_id>`** continues it under the same id. What was scored is
+    restored, and only the rest is called. An answer is served from the cache while it is still
+    the run's own (the stop record keeps a fingerprint of each), and a reply that held no score
+    is restored as its failed `0.0`. The run keeps the budget it stopped under, counting on from
+    what it spent; a flag raises a limit. A `--no-cache` run resumes as one.
+  - A resume is refused for a finished run, a replay, another eval, or a dataset whose items
+    or order changed.
+  - The finished run's manifest gains `budget`, `spent` and `stops`. `eval compare` on a
+    stopped run says how to resume it.
+  - `eval run --estimate` says whether the run fits its budget.
+- **`evald connect --mcp <claude-code|codex|gemini-cli|cursor>`** (ROADMAP item 5.6,
+  part 2): one command sets a coding agent up to use evald
+  ([CONFIG.md](./docs/CONFIG.md#evald-connect---mcp-tool)). It registers evald's MCP server
+  through the tool's own command (`claude mcp add`, `codex mcp add`, `gemini mcp add`; Cursor's
+  `.cursor/mcp.json`), and installs the skill pack: four short guides for curating a dataset,
+  writing an evaluator, reading a comparison and calibrating a judge (`SKILL.md` files in
+  `.claude/skills/` or `.agents/skills/`, Cursor rules in `.cursor/rules/`). `--token-env`
+  sends the bearer token from a variable, `--dry-run` changes nothing. Checked against Claude
+  Code 2.1.325, Codex 0.169.0 and Gemini CLI 0.68.0; Cursor's is not checked live.
+- **`--json` on the report commands** (ROADMAP item 5.6, part 3): `evald cost`,
+  `evald latency`, `evald eval compare` and `evald egress report` print JSON instead of a table,
+  so agents and scripts stop parsing tables (`evald sessions` and `evald monitor test` had it).
+  `eval compare --json` prints the `evald.report/v1` document `--report-json` writes, keeps its
+  exit code, and sends why a gate failed to stderr. In `evald cost`, a cost no span had is
+  `null`, never `0`, and the total covers every span whatever `--limit` shows.
+- **Scoped MCP writes** (ROADMAP item 5.6, part 1): a coding agent can curate a
+  dataset, label, backtest a monitor and run an eval through MCP. Writes stay off by default,
+  and each write tool sits behind its own scope
+  ([API.md § Write tools and their scopes](./docs/API.md#write-tools-and-their-scopes)).
+  - **`--mcp-allow-writes=<scopes>`** (`serve`) and **`--allow-writes=<scopes>`** (`evald mcp`)
+    take a comma-separated list: `datasets`, `scores`, `monitors`, `evals`, `judge-calls`. The
+    flag given bare, or `EVALD_MCP_ALLOW_WRITES=true`, still grants `add_score` alone.
+  - **`add_to_dataset`** (`datasets`) adds the rows of a query, or given items, to
+    `<data_dir>/datasets/<name>.jsonl` through the same versioned write as
+    `evald dataset from-sql`, with dedupe and a manifest source of kind `mcp`.
+  - **`monitor_test`** (`monitors`) backtests monitor rules over the store's history, as
+    `evald monitor test` does, at most 5,000 windows across all the rules.
+  - **`run_eval`** (`evals`) runs an eval config and stores the run, returning its id, means and
+    whether it passed. Its judges make **no call** unless `judge-calls` is granted: each item is
+    answered from the judge cache, and an item the cache does not hold fails the run. It reads
+    its config and dataset only from under the eval root: the data directory, or
+    `serve --mcp-eval-root` / `evald mcp --eval-root`.
+  - **A write without its scope is refused and audited.** The tool is not listed, a call to it
+    gets JSON-RPC `-32602` naming the scope, and every call to a write tool, refused or not, is
+    an `evald.mcp` span (tool, scope, outcome, arguments, error) and a log line. The span is
+    written once the call has ended, best-effort, and passes through `--redact`.
+  - The judge cache is shared within a process, so `run_eval` on `serve` reads it while online
+    eval holds it. A monitor backtest makes its query context again every 20 s, so a long one
+    is safe on a store whose compactor runs.
+- **A thin review queue** (ROADMAP item 5.5): human labels go from a queue to
+  `eval calibrate` with no export step ([CONFIG.md § evald review](./docs/CONFIG.md#evald-review)).
+  - **`evald review`** labels a queue in the terminal as one reviewer. The queue is the rows of
+    a read-only query (each names a `span_id`, `trace_id` or `session_id`; default every
+    trace), or a `--sample` of them that is the same for every reviewer. The rubric is
+    `name=pass` or `name=MIN..MAX`. Answers are one line each (`p`, `f`, a number, an optional
+    note), so they can be piped in. `--json` prints the queue.
+  - **The console's Review view** labels the same queue, keyboard first, through
+    `POST /v1/review/queue` and `POST /v1/review/labels` ([API.md § Review](./docs/API.md#review)).
+  - **A label is a human score with a reviewer**, stored under
+    `review:<target>:<name>:<reviewer>`, so relabelling replaces it. A range label is stored as
+    the fraction of its range, so it compares with a judge's 0-1 score, and `str_value` keeps
+    what was typed.
+  - **Scores carry an optional `reviewer`**: a new last column of the `scores` table and of the
+    score export schema (nullable, so an older export still reads), a field of
+    `POST /v1/scores`, and a Phoenix annotation's `metadata.reviewer`.
+  - **`eval calibrate` with several reviewers** keeps each reviewer's newest label on a target
+    and pairs the judge with their mean. With two or more reviewers it reports how well they
+    agree, over the targets they all labelled: Cohen's kappa for two, Fleiss' for more. Labels
+    with no reviewer behave as before.
+- **Monitors you can test** (ROADMAP item 5.4): alerts for teams with no Prometheus
+  ([docs/MONITORS.md](./docs/MONITORS.md)).
+  - **`serve --monitors rules.yaml`** evaluates SQL rules over `spans` and `scores` on their
+    schedules. A rule returns one row per group, with a numeric `value`, and has a threshold
+    (`above` / `below`), a `window`, an `every` and a `cooldown`. The query reads its window
+    through `{start}` and `{end}`; a rule without them is refused. `examples/monitors.yaml`
+    covers cost per session, judge pass rate, p95 latency, error rate and unpriced calls.
+  - **Once per breach.** A group fires when it crosses the threshold and resolves when it comes
+    back. A breach inside the cooldown waits for it.
+  - **State survives a restart.** Each rule's state and the notifications not yet delivered are
+    in `monitors.redb`, written in one transaction per evaluation. A restart neither fires an
+    ongoing breach again nor forgets a notification.
+  - **The webhook** carries Alertmanager's webhook body (version 4), signed with HMAC-SHA256
+    (`X-Evald-Signature: t=<secs>,v1=<hex>` over `<t>.<body>`). A failed delivery is retried with
+    backoff under the same `X-Evald-Delivery` id, for up to 24 hours. Deliveries to one webhook
+    keep their order: one waiting to be retried holds back the rest, so an alert never resolves
+    at the receiver before it fired. Delivery runs on its own schedule beside the evaluations,
+    so a slow receiver never delays a rule.
+  - **A webhook is `https://`**, or plain `http://` to a receiver on the same machine. Anything
+    else needs `allow_insecure: true`, because the alert and its headers would cross the network
+    in the clear. A webhook on this machine never goes through `HTTP(S)_PROXY` or `ALL_PROXY`,
+    which would carry it off the machine.
+  - **A truncated evaluation resolves nothing it did not read.** A query that returns more than
+    10,000 groups keeps the unread ones' firing state, rather than reporting them as recovered.
+  - **Delivery goes through the egress door** (`--egress-allow`, `--offline`) and into its
+    ledger (purpose `monitor`). A webhook the door refuses stops `serve` at startup, and so does
+    an unset or short secret.
+  - **`evald monitor test rules.yaml --since 30d`** replays the rules over stored history with
+    the same decisions, and sends nothing. For each rule it prints when it would have fired, the
+    peak, and when it resolved. A rule that never fired shows the values it saw. A query that
+    matched nothing in every window says so. `--step` gives a coarser replay; `--json` prints
+    every breach.
+  - **History is in the store.** Each fire and resolve is a span of service `evald.monitor`, one
+    trace per breach.
+  - **The `webhook` feature** carries the HTTP client, off by default as `judge` is. The
+    default build evaluates, records and logs, and refuses a rule that names a webhook. The
+    judge's egress-checked client moved to `egress::client`, so both features go through one
+    door. `scripts/check-no-network.sh --selftest` now proves that the `webhook` build is
+    flagged too.
+  - `sql::context` and `sql::run` split `sql::query`, so a backtest registers the store once
+    for all its windows.
+- **The dataset loop** (ROADMAP item 5.1): from a production failure to a regression
+  test with no hand-written JSONL.
+  - **`evald dataset from-sql "<query>"`** writes the rows of any read-only SQL over `spans` and
+    `scores` as dataset items. Columns fill fields by name (`input_value`, `output_value`,
+    `expected`, `id`, `context`, `trace_id`, `span_id`) or by `--map field=column`; every other
+    column goes into the item's `metadata`. Every item carries its trace and/or span id; a query
+    without one is refused. `--append`, `--replace` and `--dedupe` (by input and expected output);
+    an existing dataset is never overwritten by accident.
+  - **Dataset versions without a database.** Beside `name.jsonl`, `name.manifest.json` records
+    the dataset's hash, each item's key and content hash, and the queries that added items.
+    `evald dataset diff a b` lists the items added, removed and changed (exit 1 when they
+    differ); `evald dataset manifest [--check]` writes or checks it.
+  - **Runs record what they were scored on.** A run's manifest holds the dataset hash and the
+    test cases' hash (key, input, expected output, context). `eval compare` warns when two runs
+    were scored on different test cases, and `--same-dataset` fails the gate on it; the JSON
+    report carries it as `dataset_change`. `eval run` warns when a dataset's manifest no longer
+    matches its items.
+  - **`evald eval init --from-sql/--from-spans`** writes a starting `eval.yaml` and dataset from
+    stored traces, refusing to overwrite either.
+  - **JSON Schemas for the eval and suite YAML** (`docs/schemas/eval-config.schema.json`,
+    `suite-config.schema.json`), generated from the config types and checked against them, so
+    editors validate and complete a config. `eval init` names the schema on the config's first
+    line.
+  - `dataset from-spans` gains `--append` and `--dedupe`, and writes a manifest with `--out`.
+- **Trajectory evaluators** (ROADMAP item 5.2): gate an agent session on what it did, with
+  no judge.
+  - `tool_choice` (the expected tools called: `subset`, `ordered` or `exact`; per item from
+    `metadata.expected_tools`), `tool_args` (each call's arguments against a JSON Schema per
+    tool), `step_budget`, `cost_budget`, `time_budget`, `loop` (the `evald sessions` loop signal
+    as a gate) and `forbidden_tools` (`name*` matches a prefix).
+  - Tool calls are counted as `evald sessions` counts them (one call per call id, nested copies
+    merged), so the two never disagree.
+  - Known answers on real recorded sessions of Claude Code 2.1.306, Codex 0.163.0 and Gemini CLI
+    0.65.0.
+- **Judge rails for agents** (ROADMAP item 5.2): `goal_completion` (did the session
+  achieve its goal, from its steps and final answer) and `tool_selection` (were its tool choices
+  sound; the reasoning names the worst one). The judge is shown the goal (the item's `input`, else
+  the session's first prompt), the numbered tool calls with failures marked (bounded: 60 calls,
+  300 characters of arguments each) and the final answer. Advisory unless a threshold names
+  them; their cache key includes the steps, so a session that ran on is judged again (other
+  rails' cache keys are unchanged). In online eval they need `sample: session`.
+- **PR feedback from CI** (ROADMAP item 5.3).
+  - `--report-markdown <path>` on `eval run` and `eval compare`: the `evald.report/v1` document
+    rendered as Markdown (deltas, confidence intervals, tests, non-inferiority verdicts, judge
+    and test-case changes, thresholds and slices), for a comment or a job summary. It is drawn
+    from the JSON document, so the comment and the exit code cannot disagree.
+  - `eval compare previous <run>`: compare with the newest earlier run of the same eval in the
+    data directory, which a CI job that caches it compares against with no run id to carry. The
+    first run of an eval has nothing to compare with, and that exits `0`. Every report asked for
+    says so, so a baseline that went missing (an evicted cache) never reads as a comparison that
+    passed:
+    - `{"passed": true, "skipped": …}` in `--report-json`;
+    - "⚠️ skipped, nothing to compare with" in `--report-markdown`;
+    - one skipped case in `--junit`.
+  - The GitHub Action gains `compare`, `compare-args` and `comment` (opt-in, with
+    `github-token`): one pull-request comment, edited in place on every re-run, holding the
+    comparison, the run and a link to the CI run. The comment is the only call to the GitHub
+    API, runs after the eval, and never changes the verdict. New outputs: `run-id`,
+    `report-json`, `report-markdown`.
+  - **Whose comment it is.** A comment is edited only if its first line is the marker *and* the
+    token's own identity wrote it, so nobody else's comment is ever adopted or overwritten.
+    - On GitHub the identity is `github-actions[bot]` for the workflow token, `GET /user` for a
+      personal token, or the `comment-author` input.
+    - On GitLab it is `GET /user` for the token, or `EVALD_COMMENT_AUTHOR`.
+  - `comment-key` (`EVALD_COMMENT_KEY` on GitLab) gives each evald job in a workflow its own
+    comment. The marker is then `<!-- evald-report:<key> -->`.
+  - The comment stays under 64,000 bytes, below GitHub's 65,536-character limit. When the
+    comparison and the run together would not fit, the comment keeps the comparison and points
+    to the run's report in the job summary or artifacts.
+  - The Markdown report is cut only at a line, never inside a character. A code fence or
+    `<details>` the cut leaves open is closed. Error text and raw output sit in a fence longer
+    than any run of backticks in them, so they cannot render as Markdown.
+  - A GitLab CI template (`ops/gitlab/evald.gitlab-ci.yml`): `.evald` for merge requests and
+    `.evald-baseline` for the default branch, a JUnit test report, and one merge-request note.
+    - The baseline cache is `unprotect: true`. Without it, merge requests from unprotected
+      branches never see what the protected default branch wrote: GitLab keeps their caches
+      apart by default.
+    - The default branch writes the baseline fresh on every run and never reads it
+      (`policy: push`). Its run is the only one in the cache, so a run planted there by a branch
+      pipeline (any Developer can write an unprotected cache) is never carried forward, and lasts
+      at most until the next default-branch pipeline.
+    - The cache and artifact paths follow `EVALD_DATA_DIR` and `EVALD_JUNIT`.
+    - The comparison's reports are kept as artifacts.
+    - `EVALD_SCRIPTS` is required, so the helper scripts that run with the job's token are
+      always pinned to a release tag.
+  - A comparison that was asked for but cannot run is "could not run" (exit 2), not a pass. That
+    covers a runner without `jq`, or a report with no run id. A requested gate is never skipped
+    quietly; a first build with no baseline is reported as skipped, as above.
+  - `ops/evald-ci.sh` (the run step both templates share) and `ops/pr-comment.sh` (the comment),
+    each tested against the real binary or a fake forge; on the public repository they sit at the
+    root, next to `action.yml`.
+- **Online session evals: `--online-eval` with `sample: session`** (ROADMAP item 5.2).
+  The unit is an agent session instead of a model call: each session is judged **once**, after no
+  span of it has arrived for `idle_secs` (default 300), on what `eval run` reads of a session item
+  (its goal, its tool calls, its final answer), with the score on the session. Errored sessions
+  and costly ones (`always:`, over their model calls) are always judged, the rest at
+  `sample_rate` by a hash of the session id. Ingest only notes each session's activity, once its
+  batch is stored; the judge's worker closes idle sessions on a timer, and a judge whose score on
+  a session is already stored does not judge it again (after a restart, say). Bounded, since
+  session ids come from clients: 100,000 sessions followed at once
+  (`evald_online_eval_open_sessions`; a new session past that is shed and counted), session ids
+  up to 256 bytes, and 500,000 trace ids across open sessions. Example:
+  `examples/eval/online-sessions.yaml`.
+- **Sessions and traces as dataset items.** An item may name a `session_id` (or `trace_id`)
+  and leave out `output`; `eval run` reads what it did from the store and scores its final
+  answer. Its scores attach to the session (`target_type = 'session'`). A dataset of past
+  sessions, run again, backfills a new evaluator over history. `dataset from-sql` makes such
+  items from a query that returns `session_id` (or `trace_id`) and no output column:
+  `SELECT DISTINCT session_id FROM spans WHERE …`. An item with neither an output nor a session
+  or trace is still refused. An item naming a trace and its session is scored on the trace; an
+  item naming a span keeps its own output, even an empty one; `--dedupe` compares session items
+  by session.
+
+### Security
+- **A page on another site cannot write through your browser.** With the bearer gate off (the
+  default), a page you visited could make your browser post spans, scores, labels or SQL to a
+  local evald, as a `text/plain` POST needs no CORS preflight. Every write route now refuses a
+  browser write from another site with `403`, DNS rebinding included: allowed are clients
+  with no `Origin` (SDKs, curl, agents), loopback origins, and the console at `localhost` or
+  an IP address. With the gate armed, a valid token is the proof. evald answers no CORS, so no
+  client that worked across origins is turned away ([API.md](./docs/API.md#evald-http-api-reference)).
+
+### Fixed
+- **`evald export` never ships a merge the store did not commit** (ROADMAP-0.7 item 4.3).
+  - **The bug.** A merge writes its block, then commits it to the store's index. A crash between
+    the two, or a failed commit, left a block the store never reads and later removes. Export
+    shipped it and retired the blocks it replaced. A later merge of a different set then brought
+    the same spans back under another name: twice in the target, for good.
+  - **The fix.** `serve --export-to`, to a directory or a bucket, now ships only the span blocks
+    in the store's index.
+  - **`evald export`** runs beside a `serve` that holds the index, so it cannot read it. It now
+    takes a merge as committed once the blocks it replaced have left the store, and no other
+    merge on disk claims one of them. A fresh merge therefore ships after
+    `--cold-merge-grace-secs`, and until then its inputs are exported.
+  - **`--json` counts a merge still waiting** as `uncommitted`.
+- **A local export target is walked without following a symbolic link, from start to end of the
+  write** (ROADMAP-0.7 item 4.3).
+  - **Before:** each path was checked for links and then used by path, which left a window to
+    swap one in.
+  - **Now, on Linux and macOS,** the target is held open for the run. Every write, read and
+    delete walks it one directory at a time from that descriptor with `O_NOFOLLOW`, so a link
+    put in place mid-run, even at the target itself, is not followed.
+  - **A link where a block's file goes** is replaced by the write, and removed by a delete, never
+    followed.
+  - **A write now also fsyncs its directory.** Windows keeps the check before each use.
+- **`cost gpu-rate --measured` counts the window's edges and tokens exactly** (from the review of
+  #1962).
+  - The window's first and last minutes count for the part of them inside it, in busy time, each
+    GPU's hours and coverage. Before, they counted whole.
+  - The tokens are those of calls that start inside the window. A call stamped after its end, by
+    a client clock running ahead, no longer lowers the rate.
+  - The report's per-GPU field `minutes` is now `reported_gpu_hours`, in hours, since a GPU can
+    now report part of a minute. `--measured` is new in this release, so no released version had
+    the old field.
+- **A span answered under a name the price table does not know is priced by the model it asked
+  for.** A self-hosted server that answers under its weights' name left its spans unpriced,
+  while a judge budget priced the same calls by the model asked for, so a run's `spent` and its
+  `evald.judge` spans' cost disagreed. Ingest, `evald cost --price-table` and the budget now
+  price by the model that answered, else the one asked for (`gen_ai.request.model`).
+- **A flex, batch or priority request was priced at the standard rate**, off by about half or
+  double: the price table dropped the tier rates and nothing read a span's tier.
+- **`eval run --estimate` prices by evald's price table.** It used a hardcoded table that
+  priced every Opus model at $15/$75 per million tokens, three times what the price table has
+  for current Opus models, and knew no model newer than its substrings. Each call is now
+  priced on its own, as a long-context tier applies per request.
+- **`evald egress report` knows a webhook build can call out.** A build with the `webhook`
+  feature and not `judge` has an HTTP client (for monitor alerts), but the report said it had
+  none. `--json`'s `http_client` says so too, and its rows now stop at the window's end as well
+  as starting at its beginning.
+- **The example monitors count spans with no service name.** `examples/monitors.yaml` and
+  docs/MONITORS.md left evald's own spans out with `service_name NOT LIKE 'evald.%'`, which is
+  NULL for a span sent without a service name, so such spans were dropped too. A cost rule over
+  an app that never set `service.name` saw nothing and never fired. They now use
+  `COALESCE(service_name, '') NOT LIKE 'evald.%'`.
+
 ## [0.5.1] - 2026-11-15
 
 The rest of the review fixes that 0.5.0's fold of the 0.6 work dropped (the judge ones came back
@@ -17,6 +620,7 @@ in 0.5.0), each with its test.
   6 added and 2 repriced since 0.5.0's table. None were dropped upstream.
 
 ### Fixed
+
 - **`eval compare` no longer reads rounding noise as a variance.** A judge that moves every
   score by the same 0.1 leaves differences that agree only to about 1e-17. The paired t-test read
   that as a spread and reported t ≈ 1e16. The non-inferiority gate read it as a bound of

@@ -6,7 +6,7 @@
 //! exposes ad-hoc SQL over them, plus the [`crate::Score`] table, so the OTel-native join
 //! (`scores.target_id = spans.span_id`) is one query away.
 //!
-//! Three tables are registered per query:
+//! Four tables are registered per query:
 //! - `cold_spans` — a DataFusion `ListingTable` over the **committed** Parquet blocks the redb
 //!   index records (explicit file paths, never a raw dir scan — so an orphan block from a
 //!   crashed flush is excluded, matching the REST read path), with real predicate/projection
@@ -14,6 +14,9 @@
 //! - `hot_spans` — an in-memory `MemTable` of the un-compacted hot tier (spans fsynced to
 //!   the WAL but not yet flushed to a block).
 //! - `scores` — an in-memory `MemTable` of the redb score store.
+//! - `metrics` — a `ListingTable` over the metrics store's blocks (`metrics/**/*.parquet`):
+//!   one row per stream per closed minute ([`crate::mstore`]). A minute is here once it closes,
+//!   15 s after it ends; the open minutes are in memory only.
 //!
 //! `spans` is then a **view** over `hot_spans ∪ cold_spans` with one row per
 //! `(trace_id, span_id)` within the hot tier, within a block, and across the two (hot
@@ -134,21 +137,183 @@ impl datafusion::logical_expr::ScalarUDFImpl for AttrUdf {
     }
 }
 
+/// `links(raw_attributes_json)`: the OTel links a span carried, as a list of
+/// `{trace_id, span_id, attributes_json}` structs, read from the attribute normalization keeps
+/// them under ([`crate::normalize::LINKS_ATTRIBUTE`]). The `span_links` view unnests it, one row
+/// per link. A span with no links gives an empty list, and so does anything under that key that
+/// is not a list of links (an entry with no string `trace_id` and `span_id` is skipped), so a
+/// client's own attribute of that name never fails a query.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct LinksUdf {
+    signature: datafusion::logical_expr::Signature,
+}
+
+impl LinksUdf {
+    fn new() -> Self {
+        use datafusion::arrow::datatypes::DataType;
+        use datafusion::logical_expr::{Signature, Volatility};
+        LinksUdf {
+            signature: Signature::uniform(1, vec![DataType::Utf8], Volatility::Immutable),
+        }
+    }
+
+    fn fields() -> datafusion::arrow::datatypes::Fields {
+        use datafusion::arrow::datatypes::{DataType, Field};
+        vec![
+            Field::new("trace_id", DataType::Utf8, false),
+            Field::new("span_id", DataType::Utf8, false),
+            Field::new("attributes_json", DataType::Utf8, true),
+        ]
+        .into()
+    }
+
+    fn item() -> datafusion::arrow::datatypes::FieldRef {
+        use datafusion::arrow::datatypes::{DataType, Field};
+        Arc::new(Field::new_list_field(
+            DataType::Struct(Self::fields()),
+            true,
+        ))
+    }
+}
+
+impl datafusion::logical_expr::ScalarUDFImpl for LinksUdf {
+    fn name(&self) -> &str {
+        "links"
+    }
+    fn signature(&self) -> &datafusion::logical_expr::Signature {
+        &self.signature
+    }
+    fn return_type(
+        &self,
+        _args: &[datafusion::arrow::datatypes::DataType],
+    ) -> datafusion::error::Result<datafusion::arrow::datatypes::DataType> {
+        Ok(datafusion::arrow::datatypes::DataType::List(Self::item()))
+    }
+    fn invoke_with_args(
+        &self,
+        args: datafusion::logical_expr::ScalarFunctionArgs,
+    ) -> datafusion::error::Result<datafusion::logical_expr::ColumnarValue> {
+        use datafusion::arrow::array::{
+            Array, ListBuilder, StringArray, StringBuilder, StructBuilder,
+        };
+        use datafusion::arrow::compute::cast;
+        use datafusion::arrow::datatypes::DataType;
+        let arrays = datafusion::logical_expr::ColumnarValue::values_to_arrays(&args.args)?;
+        let json = cast(&arrays[0], &DataType::Utf8)?;
+        let json = json
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("cast to Utf8");
+        let mut out = ListBuilder::new(StructBuilder::from_fields(Self::fields(), json.len()))
+            .with_field(Self::item());
+        for i in 0..json.len() {
+            let links = (!json.is_null(i))
+                .then(|| serde_json::from_str::<serde_json::Value>(json.value(i)).ok())
+                .flatten();
+            let entries = links
+                .as_ref()
+                .and_then(|v| v.get(crate::normalize::LINKS_ATTRIBUTE))
+                .and_then(|v| v.as_array());
+            for link in entries.into_iter().flatten() {
+                let (Some(trace_id), Some(span_id)) = (
+                    link.get("trace_id").and_then(|v| v.as_str()),
+                    link.get("span_id").and_then(|v| v.as_str()),
+                ) else {
+                    continue;
+                };
+                let attributes = link.get("attributes").map(|a| a.to_string());
+                let entry = out.values();
+                entry
+                    .field_builder::<StringBuilder>(0)
+                    .expect("trace_id")
+                    .append_value(trace_id);
+                entry
+                    .field_builder::<StringBuilder>(1)
+                    .expect("span_id")
+                    .append_value(span_id);
+                entry
+                    .field_builder::<StringBuilder>(2)
+                    .expect("attributes_json")
+                    .append_option(attributes);
+                entry.append(true);
+            }
+            out.append(true);
+        }
+        Ok(datafusion::logical_expr::ColumnarValue::Array(Arc::new(
+            out.finish(),
+        )))
+    }
+}
+
+/// The `span_links` view: one row per OTel link a span carried, from the span (`trace_id`,
+/// `span_id`, `start_unix_nano`) to the one it links to (`linked_trace_id`, `linked_span_id`),
+/// with the link's own attributes as JSON (`link_attributes_json`, read with `attr()`). A
+/// substring test skips the spans with no links before any JSON is parsed.
+fn span_links_view() -> String {
+    let key = crate::normalize::LINKS_ATTRIBUTE;
+    format!(
+        "CREATE VIEW span_links AS \
+         SELECT trace_id, span_id, start_unix_nano, \
+                get_field(link, 'trace_id') AS linked_trace_id, \
+                get_field(link, 'span_id') AS linked_span_id, \
+                get_field(link, 'attributes_json') AS link_attributes_json \
+         FROM ( \
+             SELECT trace_id, span_id, start_unix_nano, unnest(links(raw_attributes_json)) AS link \
+             FROM spans \
+             WHERE strpos(raw_attributes_json, '\"{key}\"') > 0 \
+         )"
+    )
+}
+
 /// Run a read-only SQL query against the store, capping the result at `row_limit` rows.
 ///
-/// Registers `spans` (hot ∪ cold, deduped) and `scores`, then executes `sql`. Rejects any
-/// non-read statement up front.
+/// Registers `spans` (hot ∪ cold, deduped), `scores` and `span_links`, then executes `sql`.
+/// Rejects any non-read statement up front.
 pub async fn query(store: &Store, sql: &str, row_limit: usize) -> anyhow::Result<SqlResponse> {
     ensure_read_only(sql)?;
+    let ctx = context(store).await?;
+    run(&ctx, sql, row_limit).await
+}
 
+/// A query context over the store as it is now: `spans`, `scores` and `attr()` registered once,
+/// for a caller that runs many queries over the same snapshot (a monitor's backtest runs one per
+/// window). New spans and scores are not seen by a context made before them.
+///
+/// The context names the cold blocks committed when it was made. A merge can retire one, and the
+/// compactor deletes it after the merge's `unlink_grace` (60 s by default). So a context must not
+/// be kept past that grace on a store whose compactor runs. `evald monitor test` opens its store
+/// without one, and `serve` makes a fresh context for each rule it evaluates.
+pub async fn context(store: &Store) -> anyhow::Result<SessionContext> {
     let ctx = SessionContext::new();
     bound_open_files(&ctx);
     register_spans(&ctx, store).await?;
     register_scores(&ctx, store)?;
+    register_metrics(&ctx, store)?;
     ctx.register_udf(datafusion::logical_expr::ScalarUDF::new_from_impl(
         AttrUdf::new(),
     ));
+    ctx.register_udf(datafusion::logical_expr::ScalarUDF::new_from_impl(
+        LinksUdf::new(),
+    ));
+    ctx.sql(&span_links_view()).await?;
+    Ok(ctx)
+}
 
+/// The output columns of `sql` on `ctx`, from its plan, without running it.
+pub async fn columns(ctx: &SessionContext, sql: &str) -> anyhow::Result<Vec<String>> {
+    ensure_read_only(sql)?;
+    let df = ctx.sql(sql).await?;
+    Ok(df
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.name().clone())
+        .collect())
+}
+
+/// Run one read-only statement on a [`context`], capped at `row_limit` rows.
+pub async fn run(ctx: &SessionContext, sql: &str, row_limit: usize) -> anyhow::Result<SqlResponse> {
+    ensure_read_only(sql)?;
     let df = ctx.sql(sql).await?;
     // Column names come from the logical plan schema (correct even for a 0-row result).
     let columns: Vec<String> = df
@@ -368,6 +533,42 @@ async fn register_spans(ctx: &SessionContext, store: &Store) -> anyhow::Result<(
     Ok(())
 }
 
+/// Register `metrics`: every block the metrics store has written, as explicit file URLs.
+///
+/// The blocks are found by listing `metrics/` rather than from an index: the metrics store has
+/// none. Every `.parquet` under it is read (a block is published by an atomic rename, so a
+/// listed one is whole), except one a merged block on disk names as replaced
+/// ([`crate::mstore::merge`]): each row is read once, from the merge or from its inputs. It is
+/// read from the files, not through the store's handle, so `evald query` on a stopped store
+/// answers too. A store with no blocks, format 1 included, has an empty `metrics` with the same
+/// columns.
+fn register_metrics(ctx: &SessionContext, store: &Store) -> anyhow::Result<()> {
+    let dir = store.data_dir().join(crate::mstore::METRICS_SUBDIR);
+    let schema = crate::mstore::block::schema();
+    // A block can vanish between the listing and the scan's registration (a merge's input past
+    // its grace, or retention): list once more rather than fail the query, as for span blocks.
+    let urls = match cold_urls(&crate::mstore::merge::live_blocks(&dir)?)? {
+        Some(urls) => urls,
+        None => cold_urls(&crate::mstore::merge::live_blocks(&dir)?)?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "a metrics block was removed twice while registering the scan; retry the query"
+            )
+        })?,
+    };
+    if urls.is_empty() {
+        let empty = MemTable::try_new(schema, vec![vec![]])?;
+        ctx.register_table("metrics", Arc::new(empty))?;
+    } else {
+        let options =
+            ListingOptions::new(Arc::new(ParquetFormat::default())).with_collect_stat(false);
+        let config = ListingTableConfig::new_with_multi_paths(urls)
+            .with_listing_options(options)
+            .with_schema(schema);
+        ctx.register_table("metrics", Arc::new(ListingTable::try_new(config)?))?;
+    }
+    Ok(())
+}
+
 /// Register the `scores` table (the redb score store, materialized in memory).
 ///
 /// This loads the whole score store into a `MemTable` per query — fine at PoC scale (scores
@@ -407,6 +608,9 @@ pub fn scores_schema() -> SchemaRef {
         Field::new("comment", DataType::Utf8, true),
         Field::new("config_id", DataType::Utf8, true),
         Field::new("ts_unix_nano", DataType::UInt64, false),
+        // Last, and nullable: a score export written before it existed still reads under
+        // this schema (the column is null), and an older reader ignores it.
+        Field::new("reviewer", DataType::Utf8, true),
     ]))
 }
 
@@ -424,6 +628,7 @@ pub fn scores_batch(scores: &[Score], schema: SchemaRef) -> anyhow::Result<Recor
     let mut comment = StringBuilder::new();
     let mut config_id = StringBuilder::new();
     let mut ts = UInt64Builder::new();
+    let mut reviewer = StringBuilder::new();
 
     for s in scores {
         let (tt, tid) = target_parts(&s.target);
@@ -438,6 +643,7 @@ pub fn scores_batch(scores: &[Score], schema: SchemaRef) -> anyhow::Result<Recor
         comment.append_option(s.comment.as_deref());
         config_id.append_option(s.config_id.as_deref());
         ts.append_value(s.ts_unix_nano);
+        reviewer.append_option(s.reviewer.as_deref());
     }
 
     let arrays: Vec<ArrayRef> = vec![
@@ -452,6 +658,7 @@ pub fn scores_batch(scores: &[Score], schema: SchemaRef) -> anyhow::Result<Recor
         Arc::new(comment.finish()),
         Arc::new(config_id.finish()),
         Arc::new(ts.finish()),
+        Arc::new(reviewer.finish()),
     ];
     Ok(RecordBatch::try_new(schema, arrays)?)
 }
@@ -518,6 +725,7 @@ mod tests {
 
     fn score_on_span(id: &str, span: &str, name: &str, v: f64) -> Score {
         Score {
+            reviewer: None,
             id: id.to_string(),
             target: ScoreTarget::Span(span.to_string()),
             name: name.to_string(),
@@ -577,6 +785,51 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn span_links_reads_only_well_formed_links() {
+        // What a client may have sent under the key itself: a string, a number, a list holding
+        // a link with no span id, a non-object and one well-formed link. Only the last is a row,
+        // and nothing fails the query.
+        let key = crate::normalize::LINKS_ATTRIBUTE;
+        let mut spans = Vec::new();
+        for (i, value) in [
+            serde_json::json!("theirs"),
+            serde_json::json!(7),
+            serde_json::json!([
+                {"trace_id": "aa"},
+                5,
+                {"trace_id": "bb", "span_id": "cc", "attributes": {"k": "v"}},
+            ]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut span = test_span("t", &format!("s{i}"), 1_700_000_000_000_000_000);
+            span.raw_attributes.insert(key.into(), value);
+            spans.push(span);
+        }
+        let (store, _d) = store_with(spans, vec![]).await;
+        let r = query(&store, "SELECT * FROM span_links", 100)
+            .await
+            .unwrap();
+        assert_eq!(
+            r.columns,
+            vec![
+                "trace_id",
+                "span_id",
+                "start_unix_nano",
+                "linked_trace_id",
+                "linked_span_id",
+                "link_attributes_json"
+            ]
+        );
+        assert_eq!(r.rows.len(), 1, "{:?}", r.rows);
+        assert_eq!(r.rows[0]["span_id"], "s2");
+        assert_eq!(r.rows[0]["linked_trace_id"], "bb");
+        assert_eq!(r.rows[0]["linked_span_id"], "cc");
+        assert_eq!(r.rows[0]["link_attributes_json"], r#"{"k":"v"}"#);
     }
 
     #[tokio::test]
@@ -751,7 +1004,7 @@ mod tests {
         ))
         .await;
         let in_cold = n("SELECT COUNT(*) AS n FROM cold_spans".to_string()).await;
-        let cost = crate::cost::cost_rows(store, crate::cost::Dimension::Model, 100)
+        let cost = crate::cost::cost_rows(store, &crate::cost::Dimension::Model, 100)
             .await
             .unwrap();
         let costed = cost.iter().map(|r| r["spans"].as_u64().unwrap()).sum();

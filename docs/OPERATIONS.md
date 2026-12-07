@@ -22,9 +22,16 @@ evald-data/
 │   ├── 2026/07/07/17/00000000000000000041-0.parquet   #   one sealed WAL segment
 │   ├── 2026/07/07/17/merged-…-….parquet               #   an hour's blocks, merged
 │   └── 2026/07/07/day-…-….parquet                     #   a closed day, merged
+├── metrics/                  # (format 2) the LLM-serving metrics store: one Parquet block per closed minute
+│   ├── state.json                                     #   checkpoint: each counter's last value
+│   ├── 2026/07/07/17/m-29724060.parquet               #   one minute's rollup rows
+│   ├── 2026/07/07/16/h-495400.parquet                 #   a past hour's minutes, merged
+│   └── 2026/07/06/d-20640.parquet                     #   a past day's blocks, merged
 ├── index.redb                # trace_id → block index + the compaction watermark
 ├── scores.redb               # the universal Score store (evals, human annotations, API)
-└── judge_cache.redb          # (only with LLM-judge use) cached judge results — scores only, never inputs/keys
+├── judge_cache.redb          # (only with LLM-judge use) cached judge results — scores only, never inputs/keys
+├── monitors.redb             # (only with --monitors) each rule's state + notifications not yet delivered
+└── datasets/                 # (only with MCP's add_to_dataset) <name>.jsonl + <name>.manifest.json
 ```
 
 The blocks are an open format — DuckDB and pandas read them directly. The full
@@ -45,6 +52,19 @@ only after a grace window, so a query already reading them is never pulled out
 from under. `evald compact` runs the same pass on demand. See
 [FORMAT.md § Merged blocks](./FORMAT.md#merged-blocks) and the
 `--cold-merge-*` flags in [CONFIG.md](./CONFIG.md).
+
+The metrics store has a path of its own and no WAL: `POST /v1/metrics` folds each point into
+its minute in memory and acknowledges; 15 s after a minute ends, it is checkpointed and written
+as one block ([FORMAT.md § Metrics blocks](./FORMAT.md#metrics-blocks)). A crash loses the open
+minutes' samples, about 75 seconds, and never double-counts (a cumulative counter's next point carries their
+increase); a clean stop writes them, and exits non-zero if it could not.
+
+The metrics store keeps its own blocks bounded, every minute. A past hour's minute blocks merge
+into one hour block, and a past day's blocks into one day block. The blocks a merge replaced are
+removed at least `--cold-merge-grace-secs` later. Blocks older than `--metrics-retention` (default 30 days)
+are removed too. A vLLM server and the DCGM exporter of its 8-GPU node come to about 4 MiB a day
+once merged, about 126 MiB at the default window (`METRICS_STORE_DECISION.md` §4). Span
+`--retention` and `evald compact` do not touch `metrics/`.
 
 ### Crash recovery semantics
 
@@ -165,12 +185,18 @@ with the `.sig` + `.pem` pair (even with a TUF cache copied in, even with
 ## Backup & restore
 
 The state to snapshot is the **whole `--data-dir`** (WAL + blocks + the redb
-files together — they are one consistent unit tied by the watermark).
+files together — they are one consistent unit tied by the watermark — and, from
+format 2, `metrics/`: the metrics store's minute blocks and the checkpoint its
+counters resume from).
 
 Safe backup, in preference order:
 
-1. **Cold backup** (simplest, always consistent): stop the process, copy the
-   directory, restart.
+1. **Cold backup** (simplest, always consistent): stop the process, then
+   `evald backup --data-dir /var/lib/evald --to /backups/evald-$(date +%F)`, then restart.
+   It copies every file with a SHA-256 manifest (`evald-backup.json`), refuses a store a
+   running evald holds, and holds the store while it copies
+   ([CONFIG.md § evald backup](./CONFIG.md#evald-backup)). A plain copy of the stopped
+   directory is as consistent, but nothing checks it on the way back.
 2. **Filesystem/volume snapshot** (LVM, ZFS, EBS) while running: the commit
    protocol is crash-safe, so restoring a point-in-time snapshot behaves exactly
    like recovering from a power cut — ACKed spans up to the snapshot are
@@ -180,8 +206,14 @@ Safe backup, in preference order:
    an index that references a block the copy missed makes reads on the restored
    dir fail.
 
-Restore = put the directory back and start evald against it. Recovery runs
-automatically on open.
+Restore = `evald restore --from /backups/evald-… --data-dir /var/lib/evald`, then start evald
+against it. Before it writes anything it checks every file against the manifest (a backup
+that lost a WAL segment, or changed since, is refused by name), it writes only into a new or
+empty directory, and it opens the store it put back, so recovery has run and it reports the
+spans, scores and metric rows there ([CONFIG.md § evald restore](./CONFIG.md#evald-restore)).
+A cold backup is taken after a clean stop, which writes the open metrics minutes, so the backup
+holds every minute the store acknowledged. A snapshot
+is restored by putting the directory back; recovery runs on open.
 
 ### The drill, and the measured numbers
 
@@ -192,26 +224,33 @@ the `restore-drill` CI job) — run it yourself against your own data the same w
 ops/restore-drill.sh target/release/evald
 ```
 
-It ingests, takes a cold backup, keeps serving, destroys the data-dir, restores,
-and asserts the property that matters:
+It ingests, checks that `evald backup` refuses the store while the server holds it, stops the
+server and takes the backup with `evald backup`, keeps serving, destroys the data-dir, restores
+with `evald restore`, and asserts the property that matters:
 
 > **A restore loses nothing that was ACK'd before the backup point.**
+
+It does the same for the metrics store: a minute of vLLM metrics posted before the backup,
+written by the clean stop that precedes it, must come back row for row.
 
 That is the durability claim — the WAL fsync is the ACK boundary — extended
 across a backup. Loss bounded by backup age is an RPO window; loss *inside* the
 backup point is a bug. The drill distinguishes them and fails on the second.
 
-It is verified to fail, not merely to pass: backing up `blocks/` and the redb
-files but omitting `wal/` — the partial-copy mistake warned against above — drops
-spans that were ACK'd before the backup, and the drill exits non-zero naming the
-count.
+It is verified to fail, not merely to pass: a plain copy of `blocks/` and the redb files
+that omits `wal/` (the partial-copy mistake warned against above) drops spans that were ACK'd
+before the backup, and the drill exits non-zero naming the count. A backup `evald backup`
+took that has since lost a WAL segment is refused by `evald restore`, which names the segment
+(`tests/backup_restore.rs`).
 
-Measured on one box (2,500 spans, 2.2 MB store, debug binary):
+Measured on one box (2,000 spans backed up, 1.4 MB, 2,500 in the live store by the loss; debug
+binary):
 
 | | |
 |---|---|
-| **RPO** | **= backup age.** Nothing ACK'd before the backup was lost; the only loss was the 500 spans ACK'd after it. Snapshot more often to shrink it — there is no additional loss to account for. |
-| **RTO** | **0.54 s** — copy back, open, WAL replay, to `/readyz`. Dominated by store size, so scale it from your own data-dir: this is ~0.5 s for 2.2 MB on a warm page cache, and a release binary recovers faster than the debug one measured here. |
+| **RPO** | **= backup age.** Nothing ACK'd before the backup was lost; the only loss was the 500 spans ACK'd after it. Back up more often to shrink it — there is no additional loss to account for. |
+| **Backup** | **0.05 s** for 1.4 MB with every file checksummed. |
+| **RTO** | **0.65 s** — `evald restore` (check, write, open), then the server's own open and WAL replay, to `/readyz`. Dominated by store size, so scale it from your own data-dir; a release binary recovers faster than the debug one measured here. |
 
 Re-run the drill after any change to how you take backups. The numbers above are
 from the harness, not an estimate — if yours differ, yours are the true ones.
@@ -220,11 +259,98 @@ Partial-loss note: the Parquet blocks are plain files — even with a damaged
 `index.redb`, the span **data** in `blocks/` remains readable by DuckDB/pandas.
 Scores live only in `scores.redb`.
 
+## Export to a warehouse
+
+`evald export` writes the cold tier as date-partitioned Parquet, incrementally, beside a running
+evald ([CONFIG.md § evald export](./CONFIG.md#evald-export)). Run it from cron, and sync the
+directory to your object store **with deletes**, so a block a merge replaced leaves the bucket
+too:
+
+```sh
+evald export --data-dir /var/lib/evald --to file:///var/lib/evald-export
+gsutil -m rsync -r -d /var/lib/evald-export gs://acme-evald/export      # or: aws s3 sync --delete
+```
+
+Then point an external table at `spans/`, with `dt` as the partition column:
+
+```sql
+-- BigQuery
+CREATE EXTERNAL TABLE evald.spans
+WITH PARTITION COLUMNS (dt DATE)
+OPTIONS (format = 'PARQUET', uris = ['gs://acme-evald/export/spans/*'],
+         hive_partition_uri_prefix = 'gs://acme-evald/export/spans');
+
+-- DuckDB
+SELECT dt, model, sum(cost_usd) FROM read_parquet('/var/lib/evald-export/spans/*/*.parquet',
+  hive_partitioning = true) GROUP BY ALL;
+```
+
+The columns are the SQL `spans` table's; `raw_attributes_json` is a JSON string, read with the
+warehouse's own JSON functions. Each span is in the export once: a merged block replaces the
+blocks it merged, and a merge of merges every block it replaced. A span sent twice sits in two
+blocks until a merge, as it does in SQL. Scores are not blocks: `evald scores export` writes them.
+
+A merge is exported once the store has committed it. A merge the store never committed, from a
+crash between writing it and committing it, is never exported. Beside a running `serve`,
+`evald export` cannot read the store's index, so it ships a merge only once the blocks it
+replaced have left the store, after `--cold-merge-grace-secs`, and exports those blocks until
+then. `serve --export-to` reads the index and ships it at once.
+
+The metrics store's blocks are exported beside the spans, under `metrics/dt=YYYY-MM-DD/`, with
+the SQL `metrics` table's columns: point a second external table at `metrics/` the same way.
+Its hour and day merges replace the minute blocks in the target as span merges do, so each row
+is there once.
+
+A `file://` target takes one export at a time: a run holds `_evald_export.lock` at the target,
+and a second run is refused while the first holds it (a cron that fires again before the last
+run ended skips a beat). The target is the export's alone: a directory that holds other files and
+no manifest is refused, as is a symbolic link at a directory inside it. On Linux and macOS the
+run holds the target open and walks it without following a link, so a link put in place mid-run
+is not followed either, and a link at a block's own name is replaced or removed, never followed.
+On Windows that one is refused too. Keep the target, and the directories above it, writable only
+by evald's user. Run the export with `serve` at 0.6.0 or later: a merge
+an older evald writes names only its direct inputs, so a merge of merges could leave blocks the
+export already shipped beside their replacement.
+
+### Straight to a bucket
+
+A build with the `objstore` feature exports to S3, an S3-compatible store or GCS itself, from the
+server, with no cron job and no sync step:
+
+```sh
+AWS_REGION=eu-west-1 AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… \
+  evald serve --data-dir /var/lib/evald --export-to s3://acme-evald/export --export-every 3600
+```
+
+- **Why from the server.** Every request the export makes is recorded in the store's egress
+  ledger (`evald egress report`, purpose `export`), and `serve` holds the store. `evald export
+  --to s3://…` also works, on a store no evald holds; beside a running server it is refused.
+- **In Kubernetes** that means no CronJob mounting the data volume, which a ReadWriteOnce
+  volume would not allow on another node.
+- **The egress door applies.** Under `--egress-allow`, list the bucket's endpoint host
+  (`acme-evald.s3.eu-west-1.amazonaws.com`, `storage.googleapis.com`). `--offline` refuses the
+  export, and the refusal is in the ledger.
+- **When the ledger is written.** A run's requests are recorded when it ends, whether it
+  succeeded or failed; a process killed in the middle of a run does not record that run's
+  requests. The records are spans of their own (`evald.egress`), so the next run exports them
+  with the rest of the cold tier: a small block a run, in the day's partition.
+- **One run at a time, without a lock file.** The manifest is written on a precondition, so a
+  run another one overtook stops at its next commit.
+- **A throttled or briefly unwell store** (429, 500, 502, 503, 504, a dropped connection or a
+  timeout) gets the request again, up to 3 tries in all, after its `Retry-After` or 1 s and then
+  2 s. That covers the manifest's GET, the LIST, block PUTs and DELETEs; the manifest's PUT is
+  sent once. Each try is in the ledger, so `evald egress report` shows them. A run that still
+  fails waits for the next `--export-every`, which carries on from the manifest
+  ([CONFIG.md § evald export](./CONFIG.md#evald-export)).
+- **Credentials** come from the environment only ([CONFIG.md § evald export](./CONFIG.md#evald-export)).
+  The prefix must be empty, or one an earlier export wrote.
+
 ## Upgrade
 
-The on-disk format is versioned and frozen at **format 1**, and a release reads
-its own format and the one before it — so an upgrade is a binary swap, never an
-export and re-import. The full policy is [FORMAT.md](./FORMAT.md).
+The on-disk format is versioned, at **format 2** since 0.6 (format 1 plus the
+metrics store's `metrics/`), and a release reads its own format and the one before
+it — so an upgrade is a binary swap, never an export and re-import. The full policy
+is [FORMAT.md](./FORMAT.md).
 
 0. With the **new** binary, before anything else: `evald migrate --check --data-dir …`. It
    writes nothing and says whether this evald reads the store's on-disk format, whether a
@@ -237,12 +363,18 @@ export and re-import. The full policy is [FORMAT.md](./FORMAT.md).
    (`store opened spans_recovered=… watermark=… format=1`) plus a
    `GET /v1/spans` smoke read.
 4. Rollback = restore the old binary + the backup.
+5. **From 0.5 to 0.6, when you want the metrics store:** once 0.6 has served for as
+   long as you might roll back, stop it, take a backup, and run
+   `evald migrate --data-dir …`. It adds `metrics/` and re-stamps the store as
+   format 2, rewriting nothing; 0.5 cannot open the store after it, so the backup is
+   the way back. Until then 0.6 serves the format-1 store with the metrics store off,
+   and `POST /v1/metrics` says to migrate.
 
 Two things the new binary may tell you instead:
 
-- **A data-dir written before the freeze** is stamped with its format marker on
-  first open. Nothing is rewritten and no data moves — only the statement of the
-  format was missing. `evald migrate --data-dir … --dry-run` reports it in
+- **A data-dir written before the freeze** is stamped with its format marker, as
+  format 1, on first open. Nothing is rewritten and no data moves — only the statement
+  of the format was missing. `evald migrate --data-dir … --dry-run` reports it in
   advance; without `--dry-run` it does the stamping outside a service window.
 - **A data-dir written by a NEWER evald** is refused, naming both versions.
   That is a downgrade, and the fix is to put the newer binary back — restoring
@@ -325,6 +457,14 @@ reclaimed and deletes nothing.
 Watch `evald_retention_blocks_dropped_total` and
 `evald_retention_bytes_reclaimed_total` to see what the sweep is actually
 reclaiming; if they stay flat while the disk fills, the window is too wide.
+
+### Metrics retention
+
+The metrics store (`metrics/`, on-disk format 2) has its own window, and unlike spans it is on
+by default: `--metrics-retention 30d`. Every minute, blocks whose minutes all predate the window
+are removed, a day block once its whole day is past it. `--metrics-retention off` keeps them.
+`evald_metric_blocks_removed_total{reason="retention"}` and
+`evald_metric_bytes_removed_total{reason="retention"}` show what it removes.
 
 ### Disk guardrails
 
@@ -436,6 +576,10 @@ in both copies. A rule that is armed but never fires still publishes a `0`, so
 evald exposes **Prometheus metrics** at `GET /metrics` (text exposition format
 0.0.4) and two Kubernetes probes, `GET /healthz` and `GET /readyz`. It also logs
 structured `tracing` lines to stderr.
+
+Without Prometheus, `serve --monitors rules.yaml` alerts on SQL rules over the store itself
+(cost per session, judge pass rate, p95 latency, error rate, unpriced calls), with a signed
+webhook and a backtest before you enable a rule: [MONITORS.md](./MONITORS.md).
 
 ### Logs
 
@@ -658,8 +802,10 @@ The second entry shows a self-hosted model: a per-token figure that reflects you
 cost by model stays comparable with hosted models. evald cannot know your utilisation, but it has your
 traffic: `evald cost gpu-rate --gpu-hour-usd <$> --gpus <n> --model <name> --since 7d` divides what the
 GPUs cost over the window by the tokens the model served in it and prints this entry
-([CONFIG.md § `evald cost gpu-rate`](./CONFIG.md#evald-cost-gpu-rate)). `evald cost --reprice-as <hosted
-model>` then shows what the same traffic would have cost on a hosted one.
+([CONFIG.md § `evald cost gpu-rate`](./CONFIG.md#evald-cost-gpu-rate)). Where several models share the
+GPUs and the store has the GPUs' metrics, `--measured` splits the bill by their measured busy time and
+prints an entry for each. `evald cost --reprice-as <hosted model>` then shows what the same traffic would
+have cost on a hosted one.
 
 **Or take the upstream file as it is.** It is accepted unchanged (`sample_spec` and entries without a
 per-token price are skipped), for example
@@ -856,7 +1002,10 @@ Use `evald eval run --estimate` first — it needs neither. Re-runs hit
 - **Authn/z: optional bearer-token gate, OFF by default.** With no token
   configured, anyone who can reach the port can write spans, write scores, and read
   everything (including `POST /v1/sql` full scans) — the intended threat model is
-  untrusted *input* on a *trusted* network (laptop, locked-down CI runner). Arm the
+  untrusted *input* on a *trusted* network (laptop, locked-down CI runner). A browser page on
+  another site is not "anyone who can reach the port": its writes are refused with `403`,
+  DNS rebinding included, so a site you visit cannot post to your local evald through your
+  browser ([API.md](./API.md#evald-http-api-reference)). Arm the
   gate with `--auth-token <tok>` (repeatable), `EVALD_AUTH_TOKEN` (comma-separated),
   and/or `--auth-token-file <path>` (one token per line; blank lines and `#`
   comments ignored) to require an `Authorization: Bearer <token>` on **every** HTTP
